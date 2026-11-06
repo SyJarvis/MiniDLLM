@@ -1,0 +1,45 @@
+"""DiffLLM configuration — a small LLaDA-style masked-diffusion language model."""
+from dataclasses import dataclass
+
+
+@dataclass
+class DiffLLMConfig:
+    # Architecture
+    vocab_size: int = 6401            # 6400 BPE + 1 mask token
+    mask_token_id: int = 6400
+    d_model: int = 384
+    n_layers: int = 8
+    n_heads: int = 6
+    head_dim: int = 64
+    max_seq_len: int = 256
+    dropout: float = 0.0
+    norm_eps: float = 1e-6
+
+    # Data / tokenizer
+    tokenizer_path: str = "/mnt/data2/reexen_datasets/llm_training/MindDiffLLM/mindlm_tokenizer"
+    data_path: str = "/mnt/data2/reexen_datasets/llm_training/minimind_orig/pretrain_t2t.jsonl"
+
+    # Diffusion (masking schedule)
+    mask_schedule: str = "linear"     # linear | cosine
+
+    # Training
+    batch_size: int = 16
+    max_steps: int = 300
+    lr: float = 3e-4
+    warmup_steps: int = 20
+    grad_clip: float = 1.0
+    weight_decay: float = 0.01
+    log_every: int = 10
+    eval_every: int = 100
+    seed: int = 0
+    device: str = "mps"               # auto-detect if "auto"
+
+    # Checkpoints
+    out_dir: str = "out"
+    pretrain_ckpt: str = "out/pretrain.pt"
+
+    def __post_init__(self):
+        if self.device == "auto":
+            import torch
+            self.device = "cuda" if torch.cuda.is_available() else (
+                "mps" if torch.backends.mps.is_available() else "cpu")
