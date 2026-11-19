@@ -3,7 +3,7 @@ from unittest import mock
 import pytest
 import torch
 
-import sft_v3_800m as trainer
+from minidllm import sft as trainer
 from sft_resume_worker import run_acceptance
 from test_sft_trainer import tiny_cfg
 
@@ -36,6 +36,44 @@ def test_resume_strict_contract(key, value):
     saved["resume_contract"] = dict(contract, **{key: value})
     with pytest.raises(ValueError, match="mismatch"):
         trainer.validate_resume(saved, contract, 11)
+
+
+def test_legacy_attention_uses_full_and_rejects_block_causal():
+    saved, full = valid_resume()
+    legacy = dict(full)
+    del legacy["attention_mode"]
+    saved["resume_contract"] = legacy
+    trainer.validate_resume(saved, full, 11)
+    block = dict(full, attention_mode="block_causal")
+    with pytest.raises(ValueError, match="mismatch"):
+        trainer.validate_resume(saved, block, 11)
+    with pytest.raises(ValueError, match="mismatch"):
+        trainer.validate_resume(dict(saved, resume_contract=block), full, 11)
+
+
+def test_legacy_tail_is_native_and_matched_modes_cannot_be_interchanged():
+    saved, legacy = valid_resume()
+    assert "tail_mode" not in legacy
+    native = dict(legacy, tail_mode="native")
+    trainer.validate_resume(dict(saved, resume_contract=legacy), native, 11)
+    trainer.validate_resume(dict(saved, resume_contract=native), legacy, 11)
+    cropped = dict(native, tail_mode="cropped_matched")
+    fixed = dict(native, tail_mode="fixed_visible")
+    for old, new in [(legacy, cropped), (legacy, fixed), (cropped, fixed), (fixed, cropped)]:
+        with pytest.raises(ValueError, match="mismatch"):
+            trainer.validate_resume(dict(saved, resume_contract=old), new, 11)
+
+
+def test_legacy_fixed_tail_preserves_sampling_across_resume():
+    saved, contract = valid_resume()
+    legacy = dict(contract, tail_mode="fixed_visible", attention_mode="block_causal")
+    explicit_default = dict(legacy, short_answer_every=0)
+    active = dict(legacy, short_answer_every=32)
+    for old, new in [(legacy, explicit_default), (explicit_default, legacy), (active, active)]:
+        trainer.validate_resume(dict(saved, resume_contract=old), new, 11)
+    for old, new in [(legacy, active), (active, legacy), (active, dict(active, short_answer_every=16))]:
+        with pytest.raises(ValueError, match="mismatch"):
+            trainer.validate_resume(dict(saved, resume_contract=old), new, 11)
 
 
 @pytest.mark.parametrize("changes", [
@@ -100,17 +138,17 @@ def test_failed_atomic_save_does_not_prune_prior_checkpoints(tmp_path):
 
 
 def test_checkpoint_defaults_reach_training(tmp_path):
-    argv = ["--mode", "train", "--cache", str(tmp_path / "cache"),
+    from test_sft_data import dialogue, make_cache
+    cache, _, *_ = make_cache(tmp_path, [dialogue(str(i), str(i)) for i in range(12)])
+    argv = ["--mode", "train", "--cache", str(cache),
             "--init", str(tmp_path / "init"), "--out", str(tmp_path / "out"),
             "--epochs", "1", "--batch_size", "2", "--global_batch_size", "5",
             "--lr", ".01", "--warmup_steps", "1", "--weight_decay", "0",
             "--grad_clip", "1", "--precision", "fp32", "--device", "cpu", "--seed", "17"]
-    with mock.patch.object(trainer, "check_cache", return_value={
-            "stats": {"train_blocks": 11, "eval_blocks": 1}}), \
-         mock.patch.object(trainer, "run_training") as run:
+    with mock.patch.object(trainer, "run_training") as run:
         trainer.main(argv)
         args = run.call_args.args[0]
-        assert args.save_every == 1000 and args.keep_last == 3 and args.resume is None
+        assert args.save_every == 1000 and args.keep_last == 3 and args.resume is None and args.tail_mode == "native"
 
 
 def test_wandb_stochastic_resume_rng_neutral(tmp_path):

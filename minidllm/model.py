@@ -378,7 +378,7 @@ class MiniDLLM(nn.Module):
             input_ids: (B, L) 包含被掩码的 token id
             t: (B,) 掩码比例或连续时间标量，范围在 [0, 1]
             key_valid: 可选 (B, L) bool 张量，True 表示真实 token（包括 MASK token）
-            block_ids: 可选 (L,) int64 张量，块间只允许访问当前及更早块，块内双向
+            block_ids: 可选 (L,) 或 (B, L) int64 张量，块间只允许访问当前及更早块，块内双向
         返回:
             logits: (B, L, vocab_size) 预测词表分布的非归一化对数概率
         """
@@ -391,10 +391,11 @@ class MiniDLLM(nn.Module):
         device = input_ids.device
         block_mask = None
         if block_ids is not None:
-            if (not isinstance(block_ids, torch.Tensor) or block_ids.shape != (L,)
+            if (not isinstance(block_ids, torch.Tensor) or block_ids.shape not in ((L,), (B, L))
                     or block_ids.dtype != torch.long or block_ids.device != device):
-                raise ValueError("block_ids must be an int64 tensor of shape (L,) on input_ids.device")
-            block_mask = (block_ids[:, None] >= block_ids[None, :])[None, None, :, :]
+                raise ValueError("block_ids must be an int64 tensor of shape (L,) or (B, L) on input_ids.device")
+            blocks = block_ids.unsqueeze(0) if block_ids.ndim == 1 else block_ids
+            block_mask = (blocks[:, :, None] >= blocks[:, None, :])[:, None, :, :]
             if key_valid is not None:
                 block_mask = block_mask & key_valid[:, None, None, :]
 

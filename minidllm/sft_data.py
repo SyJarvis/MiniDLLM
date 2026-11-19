@@ -1,5 +1,6 @@
 """Streaming, immutable dialogue cache for assistant-only blockwise SFT."""
 
+from bisect import bisect_left
 import hashlib
 import json
 import math
@@ -14,11 +15,12 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from block_sample_v3 import build_block_sample
-from pretrain_v3_800m_data import file_sha, tokenizer_sha
+from .blocks import build_block_sample
+from .pretrain_data import epoch_indices, file_sha, tokenizer_sha
 
 VERSION = "sft-dialogue-blocks-v2"
 SAMPLING = "all_answer_blocks;full_partial_50pct;sample_mean"
+TAIL_MODES = ("native", "cropped_matched", "fixed_visible")
 # Reject common role delimiters even when a tokenizer does not register them.
 DELIMITER = re.compile(r"<\|[^\r\n]*?\|>|\[/?INST\]|<<\s*/?SYS\s*>>|</?s>", re.IGNORECASE)
 INLINE_THINK = re.compile(r"<\s*/?\s*think\b", re.IGNORECASE)
@@ -267,23 +269,41 @@ def prepare(raw_path, cache, tokenizer, tokenizer_path, *, max_seq_len, block_si
 
 class SFTBlocks(Dataset):
     """Disk-backed all-block index; local seeded masks, eval always epoch zero."""
-    def __init__(self, cache, split, manifest=None):
+    def __init__(self, cache, split, manifest=None, *, block_causal=False, tail_mode="native"):
         if split not in ("train", "eval"):
             raise ValueError("unknown split")
+        if tail_mode not in TAIL_MODES:
+            raise ValueError("unknown tail mode")
         self.manifest = manifest if manifest is not None else check_cache(cache)
         self.settings = self.manifest["settings"]
         self.split, self.epoch = split, 0
+        self.block_causal = block_causal
+        self.tail_mode = tail_mode
         self.count = self.manifest["stats"][f"{split}_blocks"]
         self.index = np.memmap(Path(cache) / f"{split}.index", dtype=DTYPE, mode="r") if self.count else []
+        self._skip_at = None
+        if tail_mode != "native" and self.count:
+            max_prefix = self.settings["max_seq_len"] - self.settings["block_size"]
+            excluded = np.flatnonzero(self.index["prefix"] > max_prefix)
+            # Each boundary is the number of retained rows before an excluded row.
+            self._skip_at = excluded - np.arange(len(excluded))
+            self.count -= len(excluded)
         path = Path(cache) / f"{split}.tokens"
         self.tokens = np.memmap(path, dtype="<u4", mode="r") if path.stat().st_size else []
 
     def __len__(self):
         return self.count
 
-    def __getitem__(self, index):
+    def cache_index(self, index):
+        """Map a dataset position to the original cache row used for noise seeding."""
         if not 0 <= index < self.count:
             raise IndexError(index)
+        if self._skip_at is not None:
+            index += int(self._skip_at.searchsorted(index, side="right"))
+        return index
+
+    def __getitem__(self, index):
+        index = self.cache_index(index)
         record = self.index[index]
         offset, prefix, size = (int(record[k]) for k in ("offset", "prefix", "block"))
         # Read only the completed prefix and this block, never later answer blocks.
@@ -295,4 +315,69 @@ class SFTBlocks(Dataset):
         # Generic helper requires four tokens, even if the first short block is earlier.
         if len(ids) < 4:
             raise ValueError("template prefix too short for block helper")
-        return build_block_sample(ids, prefix, size, positions, self.settings["mask_id"])
+        block_size = self.settings["block_size"]
+        mask_id = self.settings["mask_id"]
+        if self.tail_mode == "fixed_visible" and size < block_size:
+            # Extend the active block with unknown keys; only real tokens are supervised.
+            suffix = block_size - size
+            ids = torch.cat((ids, ids.new_full((suffix,), mask_id)))
+            masked, targets, pred, time, n = build_block_sample(ids, prefix, block_size, positions, mask_id)
+            # Keep the noise condition identical to the paired cropped sample.
+            time.fill_(len(positions) / size)
+            sample = masked, targets, pred, time, n
+        else:
+            sample = build_block_sample(ids, prefix, size, positions, mask_id)
+        if not self.block_causal:
+            return sample
+
+        # prepare() writes each turn's blocks consecutively at one token offset.
+        # Its first block starts at the original generation prompt boundary.
+        earliest = max(0, index - prefix // block_size)
+        first = bisect_left(self.index["offset"], offset, earliest, index + 1)
+        prompt_length = int(self.index[first]["prefix"])
+        block_ids = torch.zeros(len(ids), dtype=torch.long)
+        block_ids[prompt_length:] = 1 + torch.arange(len(ids) - prompt_length) // block_size
+        return (*sample, block_ids)
+
+
+class ShortAnswerSampler:
+    """Replace one rotating slot per window with a complete 1–8 token answer plus EOS."""
+    def __init__(self, dataset, every, seed):
+        if dataset.split != "train" or dataset.tail_mode != "fixed_visible":
+            raise ValueError("short answer sampling requires the fixed_visible train view")
+        if type(every) is not int or every < 1:
+            raise ValueError("short answer sampling interval must be a positive integer")
+        self.every = every
+        self.seed = seed
+        index = dataset.index
+        max_prefix = dataset.settings["max_seq_len"] - dataset.settings["block_size"]
+        pool = []
+        skipped = 0
+        for start in range(0, len(index), 65536):
+            rows = index[start:start + 65536]
+            fits = rows["prefix"] <= max_prefix
+            excluded = np.flatnonzero(~fits)
+            # A short final block also occurs on long turns. Require the same row
+            # to begin the answer, identified by its first occurrence at this offset.
+            local = np.flatnonzero(fits & (rows["block"] >= 2) & (rows["block"] <= 9)
+                                   & (rows["length"] - rows["prefix"] == rows["block"]))
+            raw = start + local
+            first = (raw == 0) | (index["offset"][raw] != index["offset"][raw - 1])
+            local = local[first]
+            pool.append(start + local - skipped - excluded.searchsorted(local))
+            skipped += len(excluded)
+        if not pool or not any(len(part) for part in pool):
+            raise ValueError("no eligible short answers in the fixed_visible train view")
+        self.pool = np.concatenate(pool)
+
+    def index_for(self, position, base_index, epoch):
+        """Map a global within-epoch position to a logical dataset index, including on resume."""
+        window, offset = divmod(position, self.every)
+        if offset != window % self.every:
+            return base_index
+        size = len(self.pool)
+        cycle, ordinal = divmod(window, size)
+        key = f"short-answer:{self.seed}:{epoch}:{cycle}".encode("ascii")
+        seed = int.from_bytes(hashlib.sha256(key).digest(), "big")
+        a, b = epoch_indices(size, seed, 0) if size > 1 else (1, 0)
+        return int(self.pool[(a * ordinal + b) % size])

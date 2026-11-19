@@ -4,8 +4,8 @@ from pathlib import Path
 import pytest
 import torch
 
-from pretrain_v3 import collate_blocks
-from sft_data import SFTBlocks, check_cache, prepare
+from minidllm.blocks import collate_blocks
+from minidllm.sft_data import SFTBlocks, ShortAnswerSampler, check_cache, prepare
 
 
 class FakeTokenizer:
@@ -80,6 +80,174 @@ def test_multiturn_all_blocks_no_future_and_eos(tmp_path):
         assert torch.equal(lhs, rhs)
     # Earlier answer becomes clean history of the later target.
     assert not torch.equal(items[3][1], all_items(cache2, manifest2)[3][1])
+
+
+@pytest.mark.parametrize("block_size", [1, 3, 16])
+def test_block_causal_ids_follow_each_turns_generation_boundary(tmp_path, block_size):
+    row = dialogue(answer="abcdefghijk")
+    row["conversations"] += dialogue("later", "next")["conversations"]
+    cache, manifest, *_ = make_cache(tmp_path, [row], block_size=block_size)
+    split = "train" if manifest["stats"]["train_blocks"] else "eval"
+    legacy = SFTBlocks(cache, split)
+    causal = SFTBlocks(cache, split, block_causal=True)
+
+    tok = FakeTokenizer()
+    expected = []
+    for turn in (1, 3):
+        messages = row["conversations"]
+        prompt = tok.apply_chat_template(messages[:turn], True, True)
+        answer_length = len(messages[turn]["content"]) + 1  # includes EOS
+        ids = [0] * len(prompt)
+        for pos in range(0, answer_length, block_size):
+            size = min(block_size, answer_length - pos)
+            ids.extend([1 + pos // block_size] * size)
+            expected.append(ids.copy())
+
+    assert len(legacy) == len(causal) == len(expected)
+    for i in reversed(range(len(expected))):
+        masked, targets, pred, time, n, blocks = causal[i]
+        old = legacy[i]
+        assert old[4] == n
+        for current, original in zip((masked, targets, pred, time), old[:4]):
+            assert torch.equal(current, original)
+        assert blocks.dtype == torch.long
+        assert blocks.tolist() == expected[i]
+
+
+@pytest.mark.parametrize("block_causal", [False, True])
+def test_matched_tail_modes_preserve_real_masks_targets_and_time(tmp_path, block_causal):
+    # Prompts of 15 or 16 characters leave space for the real tail but not four slots.
+    rows = [dialogue("q", "a" * 15), dialogue("r", "b" * 15), dialogue("abcdefgh", "c"),
+            dialogue("a", "z" * 14), dialogue("q", "d" * 15), dialogue("ab", "e"),
+            dialogue("abc", "f"), dialogue("a", "g" * 16)]
+    cache, manifest, *_ = make_cache(tmp_path, rows, max_seq_len=26, block_size=4, eval_fraction=1e-30)
+    native, cropped, fixed = [
+        SFTBlocks(cache, "train", manifest, block_causal=block_causal, tail_mode=mode)
+        for mode in ("native", "cropped_matched", "fixed_visible")
+    ]
+    kept = [2, 3, 4, 5, 7, 8]
+    assert len(native) == 10
+    assert len(cropped) == len(fixed) == len(kept)
+    assert [fixed.cache_index(i) for i in range(len(fixed))] == kept
+    saw_partial = saw_full = False
+    for epoch in range(8):
+        native.epoch = cropped.epoch = fixed.epoch = epoch
+        for i, original_index in enumerate(kept):
+            old, control, experiment = native[original_index], cropped[i], fixed[i]
+            assert cropped.cache_index(i) == original_index
+            for j in range(4):
+                assert torch.equal(old[j], control[j])
+            assert old[4] == control[4]
+            prefix = int(native.index[original_index]["prefix"])
+            n = control[4]
+            assert experiment[4] == prefix + 4 <= 26
+            for j in range(3):
+                assert torch.equal(experiment[j][:, :n], control[j])
+            assert torch.equal(experiment[3], control[3])
+            if block_causal:
+                assert torch.equal(experiment[5][:n], old[5])
+                assert (experiment[5][n:] == old[5][-1]).all()
+            if n < experiment[4]:
+                assert experiment[1][0, n - 1] == FakeTokenizer.eos_token_id
+                assert (experiment[0][0, n:] == 255).all()
+                assert not experiment[2][0, n:].any()
+                saw_partial |= control[3].item() < 1.
+                saw_full |= control[3].item() == 1.
+    assert saw_partial and saw_full
+
+    items = [fixed[i] for i in range(len(fixed))]
+    inputs, _, pred, _, valid, *_ = collate_blocks(items, 255)
+    assert (~valid).any()  # ordinary microbatch padding still exists
+    for i, item in enumerate(items):
+        n, end = cropped[i][4], item[4]
+        assert valid[i, :end].all() and not valid[i, end:].any()
+        assert (inputs[i, n:end] == 255).all()
+        assert not pred[i, n:].any()
+
+
+def test_matched_tail_modes_empty_views_and_invalid_mode(tmp_path):
+    cache, manifest, *_ = make_cache(tmp_path, [dialogue("a", "q" * 15)],
+                                      max_seq_len=26, block_size=4, eval_fraction=1e-30)
+    assert len(SFTBlocks(cache, "train", manifest)) == 1
+    for split in ("train", "eval"):
+        for mode in ("fixed_visible", "cropped_matched"):
+            dataset = SFTBlocks(cache, split, manifest, tail_mode=mode)
+            assert len(dataset) == 0
+            with pytest.raises(IndexError):
+                dataset[0]
+    with pytest.raises(ValueError, match="tail mode"):
+        SFTBlocks(cache, "train", manifest, tail_mode="unknown")
+
+
+def test_short_answer_sampler_pool_uses_complete_single_block_answers(tmp_path):
+    # The long prompt fits the cache but cannot accommodate a 16-slot visible block.
+    multi = dialogue("m" * 11)
+    multi["conversations"] += dialogue("xy", "next")["conversations"]
+    rows = [dialogue("a"), dialogue("b", "q" * 45), dialogue("c" * 20),
+            dialogue("d" * 8), dialogue("e" * 9), multi]
+    cache, manifest, *_ = make_cache(tmp_path, rows, block_size=16, max_seq_len=64, eval_fraction=1e-30)
+    data = SFTBlocks(cache, "train", manifest, block_causal=True, tail_mode="fixed_visible")
+    sampler = ShortAnswerSampler(data, every=2, seed=42)
+    answers = []
+    for logical in sampler.pool:
+        raw = data.cache_index(int(logical))
+        record = data.index[raw]
+        start = int(record["offset"]) + int(record["prefix"])
+        ids = data.tokens[start:start + int(record["block"])].tolist()
+        assert ids[-1] == FakeTokenizer.eos_token_id
+        answers.append("".join(chr(t - 10) for t in ids[:-1]))
+    assert answers == ["a", "d" * 8, "xy"]
+    with pytest.raises(ValueError, match="fixed_visible train"):
+        ShortAnswerSampler(SFTBlocks(cache, "eval", manifest, tail_mode="fixed_visible"), 2, 42)
+    with pytest.raises(ValueError, match="fixed_visible train"):
+        ShortAnswerSampler(SFTBlocks(cache, "train", manifest), 2, 42)
+    with pytest.raises(ValueError, match="positive integer"):
+        ShortAnswerSampler(data, 0, 42)
+
+
+def test_short_answer_sampler_rotates_slots_and_replays_from_any_cursor(tmp_path):
+    from minidllm.pretrain_data import epoch_indices
+    rows = [dialogue("ok", str(i)) for i in range(5)]
+    rows.extend(dialogue("a" * 19, str(i)) for i in range(80))
+    cache, manifest, *_ = make_cache(tmp_path, rows, block_size=16, eval_fraction=1e-30)
+    data = SFTBlocks(cache, "train", manifest, block_causal=True, tail_mode="fixed_visible")
+    every = 8
+    sampler = ShortAnswerSampler(data, every, 42)
+    assert len(sampler.pool) == 5
+    streams = []
+    for epoch in (0, 1):
+        a, b = epoch_indices(len(data), 42, epoch)
+        baseline = [(a * i + b) % len(data) for i in range(len(data))]
+        actual = [sampler.index_for(i, old, epoch) for i, old in enumerate(baseline)]
+        chosen = []
+        for i, old in enumerate(baseline):
+            if i % every == (i // every) % every:
+                chosen.append(actual[i])
+            else:
+                assert actual[i] == old
+        for start in range(0, len(chosen), len(sampler.pool)):
+            cycle = chosen[start:start + len(sampler.pool)]
+            assert set(cycle) <= set(sampler.pool)
+            assert len(set(cycle)) == len(cycle)
+        # Recreate independent rank streams from a non-window-aligned resume cursor.
+        for rank in range(4):
+            resumed = ShortAnswerSampler(data, every, 42)
+            for i in range(19 + rank, len(data), 4):
+                assert resumed.index_for(i, baseline[i], epoch) == actual[i]
+        streams.append(chosen)
+    assert streams[0] != streams[1]
+
+
+def test_short_answer_sampler_singleton_and_empty_pool(tmp_path):
+    cache, manifest, *_ = make_cache(tmp_path, [dialogue("x")], block_size=16, eval_fraction=1e-30)
+    data = SFTBlocks(cache, "train", manifest, tail_mode="fixed_visible")
+    sampler = ShortAnswerSampler(data, 1, 42)
+    assert [sampler.index_for(i, 99, 0) for i in range(3)] == [0, 0, 0]
+    other = tmp_path / "long_only"
+    other.mkdir()
+    cache, manifest, *_ = make_cache(other, [dialogue("x" * 19)], block_size=16, eval_fraction=1e-30)
+    with pytest.raises(ValueError, match="no eligible short answers"):
+        ShortAnswerSampler(SFTBlocks(cache, "train", manifest, tail_mode="fixed_visible"), 2, 42)
 
 
 def test_split_dedup_fixed_eval_and_padding(tmp_path):
@@ -217,8 +385,8 @@ def test_injected_delimiters_rejected_before_template(tmp_path, marker):
                                          'token_range', 'mask', 'index_block', 'index_offset'])
 def test_rehashed_cache_semantic_corruption(tmp_path, corruption):
     import numpy as np
-    from pretrain_v3_800m_data import file_sha
-    from sft_data import DTYPE, FILES, fingerprint
+    from minidllm.pretrain_data import file_sha
+    from minidllm.sft_data import DTYPE, FILES, fingerprint
     cache, manifest, *_ = make_cache(tmp_path)
     if corruption in ('token_range', 'mask'):
         path = next(cache / f'{split}.tokens' for split in ('train', 'eval')

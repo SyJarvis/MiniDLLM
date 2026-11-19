@@ -1,4 +1,4 @@
-"""Comprehensive verification tests for MiniDLLM v2 architecture.
+"""Comprehensive verification tests for the MiniDLLM architecture.
 
 Tests:
 a) Forward pass logits shape and loss calculation.
@@ -11,30 +11,14 @@ e) Device and dtype flexibility (cpu/mps/cuda, float32/bfloat16).
 f) Tied embedding weight verification and mask_sequence capping rules.
 """
 
-import importlib.util
 import math
-import sys
-from pathlib import Path
 import unittest
 from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
 
-# Dynamically load minidllm_v2 module from model/minidllm_v2.py
-ROOT_DIR = Path(__file__).resolve().parent.parent
-MODULE_PATH = ROOT_DIR / "model" / "minidllm_v2.py"
-spec = importlib.util.spec_from_file_location("minidllm_v2", str(MODULE_PATH))
-v2 = importlib.util.module_from_spec(spec)
-sys.modules["minidllm_v2"] = v2
-spec.loader.exec_module(v2)
-
-MiniDLLM = v2.MiniDLLM
-RMSNorm = v2.RMSNorm
-SwiGLU = v2.SwiGLU
-Attention = v2.Attention
-precompute_rope_freqs_cis = v2.precompute_rope_freqs_cis
-apply_rotary_emb = v2.apply_rotary_emb
+from minidllm.model import Attention, MiniDLLM, apply_rotary_emb, precompute_rope_freqs_cis
 
 
 class DummyConfig:
@@ -65,7 +49,7 @@ class DummyConfig:
         self.mask_schedule = mask_schedule
 
 
-class TestMiniDLLMv2(unittest.TestCase):
+class TestMiniDLLM(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(42)
         self.cfg = DummyConfig()
@@ -187,7 +171,7 @@ class TestMiniDLLMv2(unittest.TestCase):
             masks.append(kwargs["attn_mask"].clone())
             return original_sdpa(q, k, v, **kwargs)
 
-        with patch.object(v2.F, "scaled_dot_product_attention", side_effect=capture_sdpa):
+        with patch.object(F, "scaled_dot_product_attention", side_effect=capture_sdpa):
             self.model(ids, t, key_valid=key_valid, block_ids=block_ids)
 
         self.assertEqual(len(masks), self.cfg.n_layers)
@@ -227,16 +211,33 @@ class TestMiniDLLMv2(unittest.TestCase):
                                           block_ids=torch.zeros(4, dtype=torch.long))
         torch.testing.assert_close(baseline, all_one_block, rtol=0, atol=1e-5)
         torch.testing.assert_close(padded, padded_one_block, rtol=0, atol=1e-5)
-        for invalid in (torch.zeros(2, 4, dtype=torch.long), torch.zeros(4, dtype=torch.bool)):
+        for invalid in (torch.zeros(3, 4, dtype=torch.long), torch.zeros(4, dtype=torch.bool)):
             with self.assertRaisesRegex(ValueError, "block_ids"):
                 self.model(ids, t, block_ids=invalid)
-        with patch.object(v2.F, "scaled_dot_product_attention", wraps=F.scaled_dot_product_attention) as sdpa:
+        with patch.object(F, "scaled_dot_product_attention", wraps=F.scaled_dot_product_attention) as sdpa:
             self.model(ids, t)
             self.assertTrue(all(call.kwargs["attn_mask"] is None for call in sdpa.call_args_list))
             sdpa.reset_mock()
             self.model(ids, t, key_valid=key_valid)
             self.assertTrue(all(torch.equal(call.kwargs["attn_mask"], key_valid[:, None, None, :])
                                 for call in sdpa.call_args_list))
+
+    def test_batched_block_ids_match_unpadded_rows_and_isolate_history(self):
+        self.model.eval()
+        ids = torch.tensor([[1, 2, 3, 4, 5, 6, 7], [8, 9, 10, 11, 12, 63, 63]])
+        blocks = torch.tensor([[0, 0, 0, 1, 1, 2, 2], [0, 0, 1, 1, 2, 0, 0]])
+        valid = torch.tensor([[True] * 7, [True] * 5 + [False] * 2])
+        times = torch.tensor([0.5, 0.25])
+        changed = ids.clone()
+        changed[0, 5:] = 18
+        changed[1, 4:] = 19
+        with torch.no_grad():
+            original = self.model(ids, times, key_valid=valid, block_ids=blocks)
+            updated = self.model(changed, times, key_valid=valid, block_ids=blocks)
+            for i, (length, history) in enumerate(((7, 5), (5, 4))):
+                single = self.model(ids[i:i+1, :length], times[i:i+1], block_ids=blocks[i, :length])
+                torch.testing.assert_close(original[i, :length], single[0], rtol=1e-5, atol=1e-5)
+                torch.testing.assert_close(original[i, :history], updated[i, :history], rtol=0, atol=1e-5)
 
     def test_generate_blockwise_passes_boundaries_to_every_forward(self):
         seen = []

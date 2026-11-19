@@ -1,4 +1,5 @@
 import copy
+import math
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -7,9 +8,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-import sft_v3_800m as trainer
-from block_sample_v3 import build_block_sample
-from pretrain_v3 import block_loss, collate_blocks
+from minidllm import sft as trainer
+from minidllm.blocks import block_loss, build_block_sample, collate_blocks
 from test_sft_data import FakeTokenizer, dialogue, make_cache
 
 
@@ -95,7 +95,7 @@ def test_strict_init_provenance(tmp_path):
 
 def test_modes_no_model_and_required_cli(tmp_path, capsys):
     cache, manifest, raw, tokenizer, settings = make_cache(tmp_path)
-    with mock.patch.object(trainer, "load_minidllm_v2") as factory:
+    with mock.patch.object(trainer, "MiniDLLM") as factory:
         trainer.main(["--mode", "check", "--cache", str(cache)])
         with pytest.raises(SystemExit):
             trainer.main(["--cache", str(cache)])
@@ -132,7 +132,7 @@ def test_synthetic_end_to_end_fresh_optimizer_and_no_overwrite(tmp_path):
         optimizers.append(optimizer)
         return optimizer
     with mock.patch.object(trainer, "config_800m", side_effect=tiny_cfg), \
-         mock.patch.object(trainer, "load_minidllm_v2", return_value=TinyModel) as factory, \
+         mock.patch.object(trainer, "MiniDLLM", side_effect=TinyModel) as factory, \
          mock.patch.object(trainer, "build_optimizer", side_effect=fresh):
         trainer.main(args)
         assert len(optimizers) == 1
@@ -155,13 +155,169 @@ def test_synthetic_end_to_end_fresh_optimizer_and_no_overwrite(tmp_path):
     assert not list(tmp_path.glob("*.partial.*"))
 
 
+def test_block_causal_pilot_uses_full_schedule_and_resumes(tmp_path):
+    cache, manifest, *_ = make_cache(tmp_path, [dialogue("abcdefghi", str(i)) for i in range(24)])
+    observed_modes = set()
+
+    class CheckedModel(trainer.MiniDLLM):
+        def forward(self, input_ids, t, key_valid=None, block_ids=None):
+            assert block_ids.shape == input_ids.shape
+            assert (block_ids.max(dim=1).values >= 1).all()
+            assert self.training == torch.is_grad_enabled()
+            observed_modes.add(self.training)
+            return super().forward(input_ids, t, key_valid=key_valid, block_ids=block_ids)
+
+    init = tmp_path / "init.pt"
+    checkpoint = initial_checkpoint(tiny_cfg(), manifest)
+    checkpoint["model_state_dict"] = trainer.MiniDLLM(tiny_cfg()).state_dict()
+    torch.save(checkpoint, init)
+    common = ["--mode", "train", "--cache", str(cache), "--init", str(init),
+              "--epochs", "1", "--batch_size", "2", "--global_batch_size", "5",
+              "--lr", ".01", "--warmup_steps", "1", "--weight_decay", "0",
+              "--grad_clip", "1", "--precision", "fp32", "--device", "cpu", "--seed", "17",
+              "--attention_mode", "block_causal", "--keep_last", "1", "--save_every", "1"]
+    pilot = tmp_path / "pilot"
+    with mock.patch.object(trainer, "config_800m", side_effect=tiny_cfg), \
+         mock.patch.object(trainer, "MiniDLLM", new=CheckedModel):
+        trainer.main(common + ["--out", str(pilot), "--pilot_steps", "1", "4"])
+        assert not pilot.exists() and not (tmp_path / "pilot.epoch1").exists()
+        assert {p.name for p in tmp_path.glob("pilot.step*")} == {"pilot.step1", "pilot.step3", "pilot.step4"}
+        end = torch.load(tmp_path / "pilot.step4", weights_only=True)
+        assert end["eval_loss"] > 0 and end["step"] == 4 and end["sample_cursor"] == 20
+        assert end["resume_contract"]["attention_mode"] == "block_causal"
+        assert end["resume_contract"]["total_steps"] > end["step"]
+        assert observed_modes == {True, False}
+        trainer.main(common + ["--out", str(tmp_path / "continued"), "--resume", str(tmp_path / "pilot.step4")])
+        trainer.main(common + ["--out", str(tmp_path / "continuous")])
+    continued, continuous = (torch.load(tmp_path / name, weights_only=True)
+                             for name in ("continued", "continuous"))
+    assert continued["eval_loss"] == continuous["eval_loss"]
+    for name, param in continuous["model_state_dict"].items():
+        assert torch.equal(param, continued["model_state_dict"][name])
+
+
+def test_matched_tail_cli_uses_identical_rows_and_reference_schedule(tmp_path):
+    rows = [dialogue("abc", str(i).zfill(width)) for i in range(20) for width in (3, 8)]
+    cache, manifest, *_ = make_cache(tmp_path, rows, max_seq_len=20, block_size=3)
+    init = tmp_path / "init"
+    saved = initial_checkpoint(tiny_cfg(), manifest)
+    saved["model_state_dict"] = trainer.MiniDLLM(tiny_cfg()).state_dict()
+    torch.save(saved, init)
+    common = ["--mode", "train", "--cache", str(cache), "--init", str(init),
+              "--attention_mode", "block_causal", "--epochs", "1", "--batch_size", "4",
+              "--global_batch_size", "8", "--lr", ".01", "--warmup_steps", "1",
+              "--weight_decay", "0", "--grad_clip", "1", "--precision", "fp32", "--device", "cpu", "--seed", "17"]
+    reference_steps = math.ceil(manifest["stats"]["train_blocks"] / 8)
+    runs = {}
+    for mode in ("cropped_matched", "fixed_visible"):
+        train = trainer.SFTBlocks(cache, "train", manifest, tail_mode=mode)
+        steps = math.ceil(len(train) / 8)
+        assert 1 < steps < reference_steps
+        seen = {True: [], False: []}
+
+        def observe(model, batch, device):
+            inputs, targets, supervised, _, valid, _ = batch
+            visible_suffix = (targets == 255) & valid
+            assert not (visible_suffix & supervised).any()
+            seen[model.training].append((targets[supervised].clone(), visible_suffix.any().item()))
+            return block_loss(model, batch, device)
+
+        out = tmp_path / mode
+        with mock.patch.object(trainer, "config_800m", side_effect=tiny_cfg), \
+             mock.patch.object(trainer, "block_loss", side_effect=observe):
+            with pytest.raises(SystemExit):
+                trainer.main(common + ["--tail_mode", mode, "--out", str(out), "--pilot_steps", str(steps+1)])
+            trainer.main(common + ["--tail_mode", mode, "--out", str(out), "--pilot_steps", str(steps)])
+        result = torch.load(f"{out}.step{steps}", weights_only=True)
+        assert result["sample_cursor"] == len(train)
+        assert result["resume_contract"]["total_steps"] == reference_steps
+        assert result["resume_contract"]["tail_mode"] == result["sft_settings"]["tail_mode"] == mode
+        runs[mode] = {}
+        for training, calls in seen.items():
+            assert any(had_suffix for _, had_suffix in calls) == (mode == "fixed_visible")
+            runs[mode][training] = torch.cat([labels for labels, _ in calls])
+    for training in (True, False):
+        assert torch.equal(runs["cropped_matched"][training], runs["fixed_visible"][training])
+
+
+@pytest.mark.parametrize("extra", [
+    ["--pilot_steps", "0"], ["--pilot_steps", "3", "2"], ["--pilot_steps", "2", "2"],
+    ["--max_steps", "1", "--pilot_steps", "1"],
+])
+def test_invalid_pilot_steps_rejected_before_cache_load(extra):
+    with mock.patch.object(trainer, "check_cache") as check, pytest.raises(SystemExit):
+        trainer.main(["--mode", "train", "--cache", "unused", *extra])
+    check.assert_not_called()
+
+
+@pytest.mark.parametrize("mode,attention,tail,every", [
+    ("check", "block_causal", "fixed_visible", "4"),
+    ("train", "full", "fixed_visible", "4"),
+    ("train", "block_causal", "cropped_matched", "4"),
+    ("train", "block_causal", "fixed_visible", "-1"),
+])
+def test_invalid_short_answer_sampling_before_cache_load(mode, attention, tail, every):
+    with mock.patch.object(trainer, "check_cache") as check, pytest.raises(SystemExit):
+        trainer.main(["--mode", mode, "--cache", "unused", "--attention_mode", attention,
+                      "--tail_mode", tail, "--short_answer_every", every])
+    check.assert_not_called()
+
+
+def test_short_answer_sampling_resume_and_unmodified_eval(tmp_path):
+    from sft_resume_worker import assert_same
+    rows = [dialogue("abc" if i % 3 == 0 else "x" * 20, str(i)) for i in range(80)]
+    cache, manifest, *_ = make_cache(tmp_path, rows, block_size=16)
+    init = tmp_path / "init.pt"
+    initial = initial_checkpoint(tiny_cfg(), manifest)
+    initial["model_state_dict"] = trainer.MiniDLLM(tiny_cfg()).state_dict()
+    torch.save(initial, init)
+    train, heldout = (trainer.SFTBlocks(cache, split, manifest, tail_mode="fixed_visible", block_causal=True)
+                      for split in ("train", "eval"))
+    batch_size, every = 5, 4
+    args = ["--mode", "train", "--cache", str(cache), "--init", str(init), "--epochs", "1",
+            "--batch_size", "2", "--global_batch_size", str(batch_size), "--lr", ".01", "--warmup_steps", "1",
+            "--weight_decay", "0", "--grad_clip", "1", "--precision", "fp32", "--device", "cpu", "--seed", "17",
+            "--attention_mode", "block_causal", "--tail_mode", "fixed_visible", "--short_answer_every", str(every)]
+    original_get = trainer.SFTBlocks.__getitem__
+
+    def run(name, step, resume=None):
+        seen = {"train": [], "eval": []}
+
+        def record_get(dataset, index):
+            seen[dataset.split].append(index)
+            return original_get(dataset, index)
+
+        out = tmp_path / name
+        with mock.patch.object(trainer, "config_800m", side_effect=tiny_cfg), \
+             mock.patch.object(trainer.SFTBlocks, "__getitem__", record_get):
+            trainer.main(args + ["--out", str(out), "--pilot_steps", str(step)]
+                         + (["--resume", str(resume)] if resume else []))
+        assert seen["eval"] == list(range(len(heldout)))
+        return Path(f"{out}.step{step}"), seen["train"]
+
+    final, complete = run("complete", 3)
+    part, first = run("first", 1)
+    resumed, remainder = run("resumed", 3, part)
+    sampler = trainer.ShortAnswerSampler(train, every, 17)
+    a, b = trainer.epoch_indices(len(train), 17, 0)
+    ordinary = [(a * i + b) % len(train) for i in range(3 * batch_size)]
+    expected = [sampler.index_for(i, orig, 0) for i, orig in enumerate(ordinary)]
+    assert expected != ordinary
+    assert complete == first + remainder == expected
+    state = torch.load(final, weights_only=True)
+    restored = torch.load(resumed, weights_only=True)
+    assert state["sft_settings"]["short_answer_every"] == state["resume_contract"]["short_answer_every"] == every
+    for key in ("model_state_dict", "optimizer_state_dict", "eval_loss", "rng_states", "sample_cursor"):
+        assert_same(state[key], restored[key])
+
+
 def test_prepare_context_guard_before_tokenizer_or_model(tmp_path):
     with mock.patch.object(trainer.AutoTokenizer, 'from_pretrained') as tokenizer, \
-         mock.patch.object(trainer, 'load_minidllm_v2') as factory:
+         mock.patch.object(trainer, 'MiniDLLM') as factory:
         with pytest.raises(SystemExit):
             trainer.main(['--mode', 'prepare', '--cache', str(tmp_path / 'cache'),
                           '--data_path', 'absent', '--tokenizer_path', 'absent',
-                          '--max_seq_len', '385', '--block_size', '16', '--eval_fraction', '.1',
+                          '--max_seq_len', '1025', '--block_size', '16', '--eval_fraction', '.1',
                           '--seed', '0', '--reasoning_policy', 'drop', '--tool_policy', 'exclude',
                           '--long_context_policy', 'skip_turn'])
         tokenizer.assert_not_called()
@@ -171,7 +327,7 @@ def test_prepare_context_guard_before_tokenizer_or_model(tmp_path):
 def test_warmup_guard_before_checkpoint_load_and_model(tmp_path):
     cache, _, *_ = make_cache(tmp_path, [dialogue(str(i), str(i)) for i in range(12)])
     with mock.patch.object(trainer.torch, 'load') as load, \
-         mock.patch.object(trainer, 'load_minidllm_v2') as factory:
+         mock.patch.object(trainer, 'MiniDLLM') as factory:
         with pytest.raises(SystemExit):
             trainer.main(['--mode', 'train', '--cache', str(cache), '--init', str(tmp_path / 'absent'),
                           '--out', str(tmp_path / 'out'), '--epochs', '1', '--batch_size', '2',
@@ -191,7 +347,7 @@ def test_bounded_probe_never_evaluates_or_saves(tmp_path, capsys):
             "--warmup_steps", "1", "--weight_decay", "0", "--grad_clip", "1000",
             "--precision", "fp32", "--device", "cpu", "--seed", "17", "--max_steps", "1"]
     with mock.patch.object(trainer, "config_800m", side_effect=tiny_cfg), \
-         mock.patch.object(trainer, "load_minidllm_v2", return_value=TinyModel), \
+         mock.patch.object(trainer, "MiniDLLM", new=TinyModel), \
          mock.patch.object(trainer, "evaluate") as evaluate, \
          mock.patch.object(trainer, "atomic_new_save") as save:
         trainer.main(args)
@@ -223,7 +379,7 @@ def test_bf16_guard_before_checkpoint_or_model(tmp_path, capsys, device, availab
                            side_effect=lambda **kw: events.append(kw) or supported) as support, \
          mock.patch.object(trainer.dist, "init_process_group") as init_group, \
          mock.patch.object(trainer.torch, "load") as load, \
-         mock.patch.object(trainer, "load_minidllm_v2") as factory:
+         mock.patch.object(trainer, "MiniDLLM") as factory:
         with pytest.raises(SystemExit):
             trainer.main(argv)
         load.assert_not_called()
@@ -284,3 +440,61 @@ def test_precision_context_train_eval_and_fp32_state(precision):
     assert all(p.dtype == torch.float32 and p.grad.dtype == torch.float32 for p in model.parameters())
     assert all(value.dtype == torch.float32 for state in optimizer.state.values()
                for value in state.values() if torch.is_tensor(value))
+
+
+def test_longer_context_sft_stage_weights_schedule_and_resume(tmp_path):
+    from sft_resume_worker import assert_same
+    rows = [dialogue("abc" + str(i), ("q" * 140 if i % 3 else "q") + str(i)) for i in range(60)]
+    old, source, raw, tok_path, options = make_cache(tmp_path, rows)
+    new = tmp_path / "long-cache"
+    target = trainer.prepare(raw, new, FakeTokenizer(), tok_path, **(options | {"max_seq_len": 192}))
+    assert target["stats"]["train_blocks"] > source["stats"]["train_blocks"]
+    cfg = tiny_cfg()
+    root_init = tmp_path / "pretrain"
+    torch.save(initial_checkpoint(cfg, source) | {"model_state_dict": trainer.MiniDLLM(cfg).state_dict()}, root_init)
+    common = ["--mode", "train", "--epochs", "1", "--batch_size", "2", "--global_batch_size", "2",
+              "--lr", ".01", "--warmup_steps", "1", "--weight_decay", "0", "--grad_clip", "1",
+              "--seed", "17", "--precision", "fp32", "--device", "cpu", "--attention_mode", "block_causal",
+              "--tail_mode", "fixed_visible", "--save_every", "1", "--keep_last", "2"]
+    with mock.patch.object(trainer, "config_800m", side_effect=tiny_cfg):
+        trainer.main(common + ["--cache", str(old), "--init", str(root_init), "--out", str(tmp_path / "parent"),
+                               "--pilot_steps", "2"])
+        parent = torch.load(tmp_path / "parent.step2", weights_only=True)
+        parent["optimizer_state_dict"] = {"poison": True}
+        parent["rng_states"] = []
+        init = tmp_path / "weights"
+        torch.save(parent, init)
+        start_hash = trainer.file_sha(init)
+        stage = common + ["--cache", str(new), "--init", str(init), "--max_seq_len", "192", "--stage_steps", "3"]
+        real_optimizer = trainer.build_optimizer
+        def new_optimizer(model, stage_cfg):
+            assert model.rope_cos.size(0) == stage_cfg.max_seq_len == 192
+            assert_same(model.state_dict(), parent["model_state_dict"])
+            return real_optimizer(model, stage_cfg)
+        with mock.patch.object(trainer, "build_optimizer", side_effect=new_optimizer):
+            trainer.main(stage + ["--out", str(tmp_path / "main")])
+        first = torch.load(tmp_path / "main.step1", weights_only=True)
+        last = torch.load(tmp_path / "main.step3", weights_only=True)
+        assert first["parent_step"] == 2 and first["cumulative_step"] == 3 and first["sample_cursor"] == 2
+        assert first["optimizer_state_dict"]["param_groups"][0]["lr"] == .01
+        assert last["step"] == 3 and last["cumulative_step"] == 5 and last["sample_cursor"] == 6
+        assert last["initialization"] == "sft_weights_only_fresh_optimizer" and last["init_sha256"] == start_hash
+        assert last["manifest"] == target and last["eval_loss"] > 0
+        assert last["resume_contract"]["stage_steps"] == last["resume_contract"]["total_steps"] == 3
+        assert last["optimizer_state_dict"]["param_groups"][0]["lr"] == trainer.lr_at(2, .01, 1, 4)
+        trainer.main(stage + ["--resume", str(tmp_path / "main.step1"), "--out", str(tmp_path / "restored")])
+        restored = torch.load(tmp_path / "restored.step3", weights_only=True)
+        for key in ("model_state_dict", "optimizer_state_dict", "rng_states", "sample_cursor", "eval_loss", "cumulative_step"):
+            assert_same(last[key], restored[key])
+        assert trainer.file_sha(init) == start_hash
+    new_cfg = tiny_cfg()
+    new_cfg.max_seq_len = 192
+    for key, change in [("config", {"rope_theta": 8000}), ("resume_contract", {"short_answer_every": 32}),
+                        ("sft_settings", {"tail_mode": "cropped_matched"}), ("manifest", {"tokenizer_sha256": "other"})]:
+        wrong = dict(parent, **{key: parent[key] | change})
+        with pytest.raises(ValueError):
+            trainer.validate_stage_parent(wrong, new_cfg, target)
+    for bad_target in [dict(target, raw_sha256="wrong"), dict(target, template_sha256="other"),
+                       dict(target, settings=target["settings"] | {"eval_fraction": .25})]:
+        with pytest.raises(ValueError):
+            trainer.validate_stage_parent(parent, new_cfg, bad_target)

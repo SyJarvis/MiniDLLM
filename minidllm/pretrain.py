@@ -8,53 +8,21 @@ import math
 import os
 import random
 import time
-import uuid
 
 import torch
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 
-from config import MiniDLLMConfig
-from data import MiniDLLMData
-from pretrain_v2 import build_optimizer, load_minidllm_v2
-from pretrain_v3 import block_loss, collate_blocks
-from pretrain_v3_800m_data import CachedBlocks, TRAIN_ROWS, TOTAL_ROWS, VERSION, epoch_indices, prepare
+from .blocks import block_loss, collate_blocks
+from .config import config_800m
+from .model import MiniDLLM
+from .pretrain_data import (BLOCK_CAUSAL_CONTEXT, BLOCK_CAUSAL_RECIPE, BLOCK_CAUSAL_SIZE,
+                            CachedBlocks, TRAIN_ROWS, TOTAL_ROWS, VERSION, epoch_indices, prepare)
+from .tokenizer import MiniDLLMData
+from .training import atomic_new_save, build_optimizer, configure_cuda_backends, lr_at
 
 
 EXPECTED_RAW_SHA256 = "31efc9a6fa7430769c0e78cde1c8ec0273ac7bbad20614c0ee58bccef327cc9d"
-
-
-def config_800m(device="cpu"):
-    cfg = MiniDLLMConfig(device=device)
-    cfg.d_model, cfg.n_layers, cfg.n_heads, cfg.head_dim = 1280, 24, 10, 128
-    cfg.ffn_hidden_dim = 5120
-    return cfg
-
-
-def configure_cuda_backends():
-    torch.backends.cuda.matmul.allow_tf32 = True
-    # Avoid masked SDPA backward NaNs on H100 with cuDNN 9.15.1.
-    # https://github.com/pytorch/pytorch/issues/196678
-    torch.backends.cuda.enable_cudnn_sdp(False)
-
-
-def atomic_new_save(checkpoint, path):
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    temporary = path + ".partial." + uuid.uuid4().hex
-    try:
-        with open(temporary, "xb") as file:
-            torch.save(checkpoint, file)
-            file.flush()
-            os.fsync(file.fileno())
-        os.link(temporary, path)  # atomic publish; never replace an existing checkpoint
-        directory = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
 
 
 def batches(dataset, seed, epoch, rank, world, global_batch, microbatch):
@@ -82,15 +50,8 @@ def batches(dataset, seed, epoch, rank, world, global_batch, microbatch):
         start = end
 
 
-def lr_at(step, peak, warmup, decay_steps):
-    if step < warmup:
-        return peak * (step + 1) / max(1, warmup)
-    progress = min(1.0, (step + 1 - warmup) / max(1, decay_steps - warmup))
-    return peak * 0.5 * (1 + math.cos(math.pi * progress))
-
-
 def schedule_for_rows(train_rows, world, batch_size, global_batch_size, warmup_steps,
-                      decay_steps=None, decay_reason=None):
+                      decay_steps=None, decay_reason=None, *, single_epoch=False):
     windows = 2 * train_rows
     if train_rows < 1 or windows < world:
         raise ValueError("not enough training windows for every rank")
@@ -99,6 +60,11 @@ def schedule_for_rows(train_rows, world, batch_size, global_batch_size, warmup_s
     full, tail = divmod(windows, global_batch_size)
     updates = full + bool(tail) - (full > 0 and 0 < tail < world)
     horizon = 2 * updates
+    if single_epoch:
+        if decay_steps is not None or decay_reason is not None or warmup_steps >= updates:
+            raise ValueError("single-epoch schedule requires warmup shorter than the epoch and no decay override")
+        return dict(effective_train_rows=train_rows, updates_per_epoch=updates, decay_steps=updates,
+                    decay_source="one_epoch_default", decay_reason=None)
     if ((decay_steps is None) != (decay_reason is None) or
             decay_reason is not None and not decay_reason.strip()):
         raise ValueError("--decay_steps requires --decay_reason; reason is only for overrides")
@@ -127,6 +93,8 @@ def seed_model_then_rank(seed, rank, factory):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("prepare", "probe", "train"), required=True)
+    parser.add_argument("--recipe", choices=("legacy", BLOCK_CAUSAL_RECIPE), default="legacy",
+                        help="block_causal_1024 uses a separate raw-text cache and one epoch from scratch")
     parser.add_argument("--data_path", default=None)
     parser.add_argument("--tokenizer_path", default=None, help="required for prepare; never loaded in train/probe")
     parser.add_argument("--expected_data_sha256", default=EXPECTED_RAW_SHA256)
@@ -152,15 +120,21 @@ def main(argv=None):
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--backend", choices=("nccl", "gloo"), default="nccl")
     args = parser.parse_args(argv)
+    block_causal = args.recipe == BLOCK_CAUSAL_RECIPE
+    if block_causal and (args.block_size != BLOCK_CAUSAL_SIZE or args.epoch != 1 or args.resume
+                         or args.decay_steps is not None or args.decay_reason is not None):
+        parser.error("block_causal_1024 requires block size 16, epoch 1, and its one-epoch scratch schedule")
     if args.mode == "prepare":
         if not args.data_path or not args.tokenizer_path:
             parser.error("prepare requires explicit --data_path and --tokenizer_path")
         if not os.path.isfile(args.data_path) or not os.path.isdir(args.tokenizer_path):
             parser.error("prepare data file or tokenizer directory not found")
         cfg = config_800m()
+        if block_causal:
+            cfg.max_seq_len = BLOCK_CAUSAL_CONTEXT
         cfg.tokenizer_path = args.tokenizer_path
         data = MiniDLLMData(cfg)
-        result = prepare(args.data_path, args.cache, data, eval_rows=args.eval_rows)
+        result = prepare(args.data_path, args.cache, data, eval_rows=args.eval_rows, recipe=args.recipe)
         if result["raw_sha256"] != args.expected_data_sha256:
             parser.error("prepared raw SHA-256 differs from --expected_data_sha256; do not train")
         print(json.dumps(result, sort_keys=True), flush=True)
@@ -186,9 +160,16 @@ def main(argv=None):
         parser.error("train requires --out and epoch 2 requires --resume (epoch 1 forbids it)")
     with open(os.path.join(args.cache, "manifest.json"), encoding="utf-8") as file:
         manifest = json.load(file)
-    if (manifest["version"] != VERSION or manifest["total_rows"] != TOTAL_ROWS or
+    if (manifest["version"] != (2 if block_causal else VERSION) or
+            manifest.get("pretrain_recipe", "legacy") != args.recipe or manifest["total_rows"] != TOTAL_ROWS or
             manifest["train_rows"] != TRAIN_ROWS or manifest["eval_rows"] != args.eval_rows):
         parser.error("unexpected cache protocol/split/evaluation size")
+    if block_causal and (manifest.get("max_seq_len") != BLOCK_CAUSAL_CONTEXT
+                         or type(manifest.get("eos_id")) is not int
+                         or not 0 <= manifest["eos_id"] < manifest["vocab_size"]
+                         or set(manifest.get("file_sha256", {})) !=
+                         {"train.tokens", "train.index", "holdout.tokens", "holdout.index"}):
+        parser.error("invalid block-causal cache metadata")
     if manifest.get("raw_sha256") != args.expected_data_sha256:
         parser.error("cache raw SHA-256 differs from --expected_data_sha256")
     if manifest.get("tokenizer_sha256") != args.expected_tokenizer_sha256:
@@ -215,16 +196,20 @@ def main(argv=None):
     dist.init_process_group(args.backend)
     try:
         cfg = config_800m(str(device))
+        if block_causal:
+            cfg.max_seq_len = BLOCK_CAUSAL_CONTEXT
+            if cfg.mask_token_id == manifest["eos_id"]:
+                raise ValueError("cache EOS equals diffusion mask ID")
         cfg.batch_size, cfg.lr, cfg.warmup_steps, cfg.seed = args.batch_size, args.lr, args.warmup_steps, args.seed
         torch.manual_seed(args.seed + rank)
         random.seed(args.seed + rank)
-        train = CachedBlocks(args.cache, "train", args.block_size, cfg.mask_token_id, args.seed)
-        heldout = CachedBlocks(args.cache, "holdout", args.block_size, cfg.mask_token_id, args.seed + 713)
+        train = CachedBlocks(args.cache, "train", args.block_size, cfg.mask_token_id, args.seed, args.recipe)
+        heldout = CachedBlocks(args.cache, "holdout", args.block_size, cfg.mask_token_id, args.seed + 713, args.recipe)
         if len(train) != manifest["stats"]["train"] * 2 or len(heldout) != args.eval_rows * 2:
             raise ValueError("cache index length disagrees with manifest")
         horizon = schedule_for_rows(manifest["stats"]["train"], world, args.batch_size,
                                     args.global_batch_size, args.warmup_steps if args.mode == "train" else 0,
-                                    args.decay_steps, args.decay_reason)
+                                    args.decay_steps, args.decay_reason, single_epoch=block_causal)
         cfg_values = {key: getattr(cfg, key) for key in (
             "vocab_size", "mask_token_id", "d_model", "n_layers", "n_heads", "head_dim",
             "ffn_hidden_dim", "max_seq_len", "dropout", "norm_eps")}
@@ -236,8 +221,11 @@ def main(argv=None):
         schedule = dict(lr=args.lr, warmup_steps=args.warmup_steps, **horizon,
                         batch_size=args.batch_size, global_batch_size=args.global_batch_size,
                         block_size=args.block_size, world_size=world, seed=args.seed)
+        if block_causal:
+            schedule.update(pretrain_recipe=args.recipe, initialization="random",
+                            attention_mode="block_causal", tail_mode="fixed_visible")
         model = seed_model_then_rank(args.seed, rank,
-                                     lambda: load_minidllm_v2()(cfg).to(device))
+                                     lambda: MiniDLLM(cfg).to(device))
         if device.type == "cuda":
             configure_cuda_backends()
         ddp = DDP(model, device_ids=[local_rank] if device.type == "cuda" else None,

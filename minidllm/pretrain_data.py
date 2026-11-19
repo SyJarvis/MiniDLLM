@@ -14,10 +14,13 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from block_sample_v3 import build_block_sample
+from .blocks import build_block_sample
 
 
 VERSION = 1
+BLOCK_CAUSAL_RECIPE = "block_causal_1024"
+BLOCK_CAUSAL_CONTEXT = 1024
+BLOCK_CAUSAL_SIZE = 16
 TOTAL_ROWS = 8468827
 TRAIN_ROWS = 7621944
 INDEX = struct.Struct("<QI")
@@ -41,12 +44,22 @@ def tokenizer_sha(path):
     return digest.hexdigest()
 
 
-def prepare(path, cache, data, total_rows=TOTAL_ROWS, train_rows=TRAIN_ROWS, eval_rows=256):
+def prepare(path, cache, data, total_rows=TOTAL_ROWS, train_rows=TRAIN_ROWS, eval_rows=256, recipe="legacy"):
     """Create once; verify and reuse complete identical caches, reject collisions."""
     if not 0 < train_rows < total_rows or eval_rows < 1:
         raise ValueError("invalid split or evaluation size")
     if sys.byteorder != "little":
         raise RuntimeError("token cache requires a little-endian host")
+    if recipe not in ("legacy", BLOCK_CAUSAL_RECIPE):
+        raise ValueError("unknown pretraining recipe")
+    block_causal = recipe == BLOCK_CAUSAL_RECIPE
+    protocol = {"version": VERSION}
+    if block_causal:
+        eos = data.tokenizer.eos_token_id
+        if (data.config.max_seq_len != BLOCK_CAUSAL_CONTEXT or type(eos) is not int
+                or not 0 <= eos < data.config.vocab_size or eos == data.config.mask_token_id):
+            raise ValueError("block-causal cache requires 1024 context and a valid tokenizer EOS")
+        protocol = {"version": 2, "pretrain_recipe": recipe, "eos_id": eos}
     if os.path.exists(cache):
         manifest_path = os.path.join(cache, "manifest.json")
         if not os.path.isfile(manifest_path):
@@ -54,7 +67,7 @@ def prepare(path, cache, data, total_rows=TOTAL_ROWS, train_rows=TRAIN_ROWS, eva
         with open(manifest_path, encoding="utf-8") as file:
             existing = json.load(file)
         token_path = Path(data.config.tokenizer_path)
-        if (existing.get("version") != VERSION or existing.get("total_rows") != total_rows or
+        if (any(existing.get(k) != v for k, v in protocol.items()) or existing.get("total_rows") != total_rows or
                 existing.get("train_rows") != train_rows or existing.get("eval_rows") != eval_rows or
                 existing.get("vocab_size") != data.config.vocab_size or
                 existing.get("max_seq_len") != data.config.max_seq_len or
@@ -73,6 +86,8 @@ def prepare(path, cache, data, total_rows=TOTAL_ROWS, train_rows=TRAIN_ROWS, eva
     db.execute("CREATE TABLE seen (digest BLOB PRIMARY KEY, text BLOB NOT NULL, split INTEGER NOT NULL)")
     counts = dict(raw_rows=0, train=0, holdout=0, invalid=0, short=0,
                   train_duplicates=0, holdout_train_duplicates=0, holdout_duplicates=0)
+    if block_causal:
+        counts.update(embedded_special=0, documents_with_eos=0, documents_without_eos_at_cap=0)
     raw_sha = hashlib.sha256()
     text_sha = {name: hashlib.sha256() for name in ("train", "holdout")}
     try:
@@ -109,7 +124,22 @@ def prepare(path, cache, data, total_rows=TOTAL_ROWS, train_rows=TRAIN_ROWS, eva
                            "holdout_train_duplicates" if previous[1] == 0 else "holdout_duplicates")
                     counts[key] += 1
                     continue
-                ids = data.encode(text, max_len=data.config.max_seq_len)
+                if block_causal:
+                    # One lookahead distinguishes a genuine terminal EOS from an embedded delimiter.
+                    limit = data.config.max_seq_len
+                    ids = data.encode(text, max_len=limit + 1)
+                    complete_eos = 0 < len(ids) <= limit and ids[-1] == eos
+                    content = ids[:-1] if complete_eos else ids[:limit]
+                    if eos in content or data.config.mask_token_id in content:
+                        counts["embedded_special"] += 1
+                        continue
+                    if len(content) < 4:
+                        counts["short"] += 1
+                        continue
+                    ids = content + [eos] if len(content) < limit else content
+                    counts["documents_with_eos" if ids[-1] == eos else "documents_without_eos_at_cap"] += 1
+                else:
+                    ids = data.encode(text, max_len=data.config.max_seq_len)
                 if len(ids) < 4:
                     counts["short"] += 1
                     continue
@@ -131,7 +161,7 @@ def prepare(path, cache, data, total_rows=TOTAL_ROWS, train_rows=TRAIN_ROWS, eva
         db.close()
         os.unlink(os.path.join(cache, "seen.sqlite3"))
         tokenizer_dir = Path(data.config.tokenizer_path)
-        manifest = {"version": VERSION, "raw_sha256": raw_sha.hexdigest(),
+        manifest = {**protocol, "raw_sha256": raw_sha.hexdigest(),
                     "text_sha256": {name: digest.hexdigest() for name, digest in text_sha.items()},
                     "stats": counts, "train_rows": train_rows, "total_rows": total_rows,
                     "eval_rows": eval_rows, "tokenizer_path": str(tokenizer_dir.resolve()),
@@ -155,10 +185,13 @@ def prepare(path, cache, data, total_rows=TOTAL_ROWS, train_rows=TRAIN_ROWS, eva
 
 
 class CachedBlocks(Dataset):
-    def __init__(self, cache, split, block_size, mask_id, seed=0):
+    def __init__(self, cache, split, block_size, mask_id, seed=0, recipe="legacy"):
         self.index = np.memmap(os.path.join(cache, split + ".index"), dtype=[("offset", "<u8"), ("length", "<u4")], mode="r")
         self.tokens = np.memmap(os.path.join(cache, split + ".tokens"), dtype="<u2", mode="r")
         self.block_size, self.mask_id, self.seed, self.epoch = block_size, mask_id, seed, 0
+        if recipe not in ("legacy", BLOCK_CAUSAL_RECIPE) or (recipe == BLOCK_CAUSAL_RECIPE and block_size != BLOCK_CAUSAL_SIZE):
+            raise ValueError("invalid pretraining recipe or block size")
+        self.recipe = recipe
 
     def __len__(self):
         return len(self.index) * 2
@@ -168,6 +201,20 @@ class CachedBlocks(Dataset):
         ids = torch.from_numpy(np.array(self.tokens[int(offset):int(offset) + int(length)], dtype=np.int64))
         rng = random.Random((self.seed * 1000003 + self.epoch * 1000000007 + index) & ((1 << 64) - 1))
         n = len(ids)
+        if self.recipe == BLOCK_CAUSAL_RECIPE:
+            # Two uniformly drawn document-aligned blocks per row and epoch.
+            width = self.block_size
+            prefix = rng.randrange((n + width - 1) // width) * width
+            size = min(width, n - prefix)
+            full = self.epoch % 2 == index % 2 or size == 1
+            masked_count = size if full else rng.randint(1, size - 1)
+            positions = range(size) if full else rng.sample(range(size), masked_count)
+            if size < width:
+                ids = torch.cat((ids, ids.new_full((width - size,), self.mask_id)))
+            sample = build_block_sample(ids, prefix, width, positions, self.mask_id, allow_empty_prefix=True)
+            inputs, targets, pred, time, valid_length = sample
+            time.fill_(masked_count / size)
+            return inputs, targets, pred, time, valid_length, torch.arange(valid_length) // width
         full = self.epoch % 2 == index % 2 or self.block_size == 1
         upper = min(16, n - 1) if index % 2 == 0 else n - 1
         if not full:

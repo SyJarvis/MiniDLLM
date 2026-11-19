@@ -2,10 +2,10 @@ import unittest
 
 import torch
 
-from block_sample_v3 import build_block_sample
+from minidllm.blocks import block_loss, build_block_sample, collate_blocks
 
 
-class TestBlockSampleV3(unittest.TestCase):
+class TestBlocks(unittest.TestCase):
     def test_import_and_basic_shape(self):
         sample = build_block_sample(torch.tensor([1, 2, 3, 4]), 1, 2, [0], 99)
         self.assertEqual(sample[0].shape, (1, 3))
@@ -65,6 +65,27 @@ class TestBlockSampleV3(unittest.TestCase):
             build_block_sample(ids, 1, 2, [0, 0], 99)
         with self.assertRaises(ValueError):
             build_block_sample(torch.tensor([1, 2, 3]), 1, 2, [0], 99)
+
+
+    def test_collate_valid_is_length_not_mask_id_and_row_loss(self):
+        first = build_block_sample(torch.tensor([1, 31, 3, 4, 5]), 2, 2, [0], 31)
+        second = build_block_sample(torch.tensor([1, 2, 3, 4, 5, 6]), 3, 3, [0, 1, 2], 31)
+        batch = collate_blocks([first, second], 31)
+        self.assertTrue(batch[4][0, 1])
+        self.assertFalse(batch[4][0, 4])
+
+        class Fixed(torch.nn.Module):
+            def forward(self, inputs, times, key_valid):
+                self.valid = key_valid
+                logits = torch.zeros(*inputs.shape, 32)
+                logits[0, 2, 3] = 8
+                return logits
+
+        model = Fixed()
+        loss = block_loss(model, batch, "cpu")
+        per = torch.nn.functional.cross_entropy(model(batch[0], batch[3], batch[4])[batch[2]],
+                                                batch[1][batch[2]], reduction="none")
+        self.assertAlmostEqual(loss.item(), ((per[0]) + per[1:].mean()).item() / 2, places=5)
 
 
 if __name__ == "__main__":

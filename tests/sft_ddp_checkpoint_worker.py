@@ -23,8 +23,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import torch
 import torch.distributed as dist
 
-import sft_v3_800m as trainer
-from sft_data import check_cache, prepare
+from minidllm import sft as trainer
+from minidllm.sft_data import check_cache, prepare
 
 
 class FakeTokenizer:
@@ -129,7 +129,7 @@ def main():
             "--lr", "0.01", "--warmup_steps", "1", "--weight_decay", "0",
             "--grad_clip", "1", "--precision", args.precision, "--device", args.device, "--seed", "17"]
     with mock.patch.object(trainer, "config_800m", side_effect=tiny_cfg), \
-         mock.patch.object(trainer, "load_minidllm_v2", return_value=TinyModel), \
+         mock.patch.object(trainer, "MiniDLLM", new=TinyModel), \
          mock.patch.object(trainer, "atomic_new_save", side_effect=tracked_save):
         trainer.main(argv)
     assert not dist.is_initialized(), "main did not clean up process group"

@@ -43,3 +43,10 @@ class MiniDLLMConfig:
             import torch
             self.device = "cuda" if torch.cuda.is_available() else (
                 "mps" if torch.backends.mps.is_available() else "cpu")
+
+
+def config_800m(device="cpu"):
+    cfg = MiniDLLMConfig(device=device)
+    cfg.d_model, cfg.n_layers, cfg.n_heads, cfg.head_dim = 1280, 24, 10, 128
+    cfg.ffn_hidden_dim = 5120
+    return cfg

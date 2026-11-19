@@ -5,7 +5,7 @@ from unittest import mock
 import torch
 import torch.nn.functional as F
 
-from pretrain_v2 import load_minidllm_v2
+from minidllm.model import MiniDLLM
 
 
 class TestPaddingAttention(unittest.TestCase):
@@ -15,10 +15,10 @@ class TestPaddingAttention(unittest.TestCase):
             vocab_size=32, mask_token_id=31, d_model=16, n_layers=2,
             n_heads=2, head_dim=8, max_seq_len=8, dropout=0.0,
         )
-        self.model = load_minidllm_v2()(cfg).eval()
+        self.model = MiniDLLM(cfg).eval()
         self.t = torch.tensor([0.6, 0.6])
 
-    def test_v2_unmasked_inference_and_all_true_mask(self):
+    def test_unmasked_inference_and_all_true_mask(self):
         ids = torch.tensor([[1, 31, 3], [4, 5, 6]])
         with mock.patch.object(F, "scaled_dot_product_attention", wraps=F.scaled_dot_product_attention) as sdpa:
             with torch.no_grad():

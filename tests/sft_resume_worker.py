@@ -20,9 +20,9 @@ import torch.distributed as dist
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import sft_v3_800m as trainer
+from minidllm import sft as trainer
 from sft_ddp_checkpoint_worker import TinyModel, make_fixture, tiny_cfg, wait_for
-from sft_data import check_cache
+from minidllm.sft_data import check_cache
 
 
 class StochasticModel(TinyModel):
@@ -121,7 +121,7 @@ def run_acceptance(root, device="cpu", precision="fp32", fake_wandb=False):
         with mock.patch.dict(sys.modules, {"wandb": type("SDK", (), {"init": staticmethod(wandb_init)})}), \
              mock.patch.object(trainer.dist, "init_process_group", side_effect=init_group), \
              mock.patch.object(trainer, "config_800m", side_effect=tiny_cfg), \
-             mock.patch.object(trainer, "load_minidllm_v2", return_value=StochasticModel), \
+             mock.patch.object(trainer, "MiniDLLM", new=StochasticModel), \
              mock.patch.object(trainer, "atomic_new_save", side_effect=save):
             try:
                 trainer.main(argv)

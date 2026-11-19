@@ -7,13 +7,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 import torch
 
-from pretrain_v3_800m_data import CachedBlocks, epoch_indices, prepare
-import pretrain_v3_800m_ddp as trainer
+from minidllm.pretrain_data import BLOCK_CAUSAL_RECIPE, CachedBlocks, epoch_indices, prepare
+from minidllm import pretrain as trainer
 
 
 class TinyData:
@@ -39,7 +40,7 @@ def worker():
     cfg.d_model, cfg.n_layers, cfg.n_heads, cfg.head_dim, cfg.ffn_hidden_dim = 16, 1, 2, 8, 64
     cfg.max_seq_len, cfg.grad_clip = 16, 1000.0
     with mock.patch.object(trainer, "config_800m", return_value=cfg), \
-         mock.patch.object(trainer, "load_minidllm_v2", return_value=TinyModel), \
+         mock.patch.object(trainer, "MiniDLLM", new=TinyModel), \
          mock.patch.object(trainer, "block_loss", side_effect=lambda model, batch, device:
                            model(batch[0], batch[3], key_valid=batch[4]).mean()), \
          mock.patch.object(trainer, "build_optimizer", side_effect=lambda model, cfg:
@@ -76,7 +77,51 @@ def make_controlled_cache(folder):
     return cache
 
 
-class Test800M(unittest.TestCase):
+class TestPretrain(unittest.TestCase):
+    def test_block_causal_cache_and_document_aligned_samples(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            data = TinyData(folder)
+            data.config.max_seq_len, data.config.mask_token_id = 1024, 31
+            data.config.tokenizer_path = root / "tokenizer"
+            data.config.tokenizer_path.mkdir()
+            data.tokenizer = SimpleNamespace(eos_token_id=2)
+            data.encode = lambda text, max_len: [2 if c == "!" else 5 for c in text[:max_len]]
+            rows = ["a" * 18, "b" * 1024, "c" * 1025, "dddd!", "ee!eee", "fffff"]
+            raw, cache = root / "raw.jsonl", root / "cache"
+            raw.write_text("".join(json.dumps({"text": text}) + "\n" for text in rows))
+            manifest = prepare(raw, cache, data, 6, 5, 1, recipe=BLOCK_CAUSAL_RECIPE)
+            self.assertEqual((manifest["version"], manifest["eos_id"]), (2, 2))
+            self.assertEqual(manifest["stats"]["embedded_special"], 1)
+            self.assertEqual(manifest["stats"]["documents_without_eos_at_cap"], 2)
+            with self.assertRaises(FileExistsError):
+                prepare(raw, cache, data, 6, 5, 1)
+            blocks = CachedBlocks(cache, "train", 16, 31, recipe=BLOCK_CAUSAL_RECIPE)
+            self.assertEqual(blocks.index["length"].tolist(), [19, 1024, 1024, 5])
+            self.assertEqual(int((blocks.tokens == 2).sum()), 2)
+            seen = set()
+            for epoch in range(16):
+                blocks.epoch = epoch
+                for index in (0, 1):
+                    inputs, targets, pred, time, length, ids = blocks[index]
+                    self.assertIn(length, (16, 32))
+                    torch.testing.assert_close(ids, torch.arange(length) // 16)
+                    start, size = length - 16, min(16, 19 - (length - 16))
+                    self.assertFalse(pred[0, :start].any())
+                    self.assertTrue(pred.any())
+                    self.assertTrue((inputs[pred] == 31).all())
+                    self.assertTrue((targets[pred] != 31).all())
+                    self.assertAlmostEqual(time.item(), pred.sum().item() / size, places=6)
+                    seen.add((start, pred.sum().item() == size))
+                    if start:
+                        self.assertEqual(targets[0, 18].item(), 2)
+                        self.assertTrue((inputs[0, 19:] == 31).all())
+                        self.assertFalse(pred[0, 19:].any())
+            self.assertEqual(seen, {(0, True), (0, False), (16, True), (16, False)})
+            plan = trainer.schedule_for_rows(100, 1, 1, 4, 2, single_epoch=True)
+            self.assertEqual(plan["decay_steps"], 50)
+            self.assertEqual(trainer.lr_at(49, 1e-4, 2, 50), 0.0)
+
     def test_prepare_explicit_paths_and_sha(self):
         with tempfile.TemporaryDirectory() as folder:
             raw = os.path.join(folder, "data.jsonl")
@@ -165,7 +210,7 @@ class Test800M(unittest.TestCase):
 
     def test_config_parameter_count_meta(self):
         with torch.device("meta"):
-            model = trainer.load_minidllm_v2()(trainer.config_800m())
+            model = trainer.MiniDLLM(trainer.config_800m())
         self.assertEqual(sum(p.numel() for p in model.parameters()), 796453120)
         self.assertIs(model.token_emb.weight, model.lm_head.weight)
 

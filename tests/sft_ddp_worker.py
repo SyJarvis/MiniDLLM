@@ -17,11 +17,10 @@ import torch
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 
-from block_sample_v3 import build_block_sample
-from pretrain_v3 import block_loss, collate_blocks
-from pretrain_v3_800m_data import epoch_indices
-from pretrain_v3_800m_ddp import lr_at
-import sft_v3_800m as trainer
+from minidllm.blocks import block_loss, build_block_sample, collate_blocks
+from minidllm.pretrain_data import epoch_indices
+from minidllm.training import lr_at
+from minidllm import sft as trainer
 
 
 class TinyModel(torch.nn.Module):
