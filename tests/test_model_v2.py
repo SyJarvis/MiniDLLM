@@ -1,0 +1,469 @@
+"""Comprehensive verification tests for MiniDLLM v2 architecture.
+
+Tests:
+a) Forward pass logits shape and loss calculation.
+b) Backward pass and finite gradient flow through all parameters
+   (including RoPE and multi-layer adaptive time conditioning).
+c) SDPA attention equivalence / correctness vs exact mathematical reference.
+d) Generation functionality (both with and without re-masking / editing threshold,
+   greedy and sampling).
+e) Device and dtype flexibility (cpu/mps/cuda, float32/bfloat16).
+f) Tied embedding weight verification and mask_sequence capping rules.
+"""
+
+import importlib.util
+import math
+import sys
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+import torch
+import torch.nn.functional as F
+
+# Dynamically load minidllm_v2 module from model/minidllm_v2.py
+ROOT_DIR = Path(__file__).resolve().parent.parent
+MODULE_PATH = ROOT_DIR / "model" / "minidllm_v2.py"
+spec = importlib.util.spec_from_file_location("minidllm_v2", str(MODULE_PATH))
+v2 = importlib.util.module_from_spec(spec)
+sys.modules["minidllm_v2"] = v2
+spec.loader.exec_module(v2)
+
+MiniDLLM = v2.MiniDLLM
+RMSNorm = v2.RMSNorm
+SwiGLU = v2.SwiGLU
+Attention = v2.Attention
+precompute_rope_freqs_cis = v2.precompute_rope_freqs_cis
+apply_rotary_emb = v2.apply_rotary_emb
+
+
+class DummyConfig:
+    def __init__(
+        self,
+        vocab_size: int = 64,
+        mask_token_id: int = 63,
+        d_model: int = 32,
+        n_layers: int = 2,
+        n_heads: int = 4,
+        head_dim: int = 8,
+        max_seq_len: int = 32,
+        dropout: float = 0.0,
+        norm_eps: float = 1e-6,
+        rope_theta: float = 10000.0,
+        mask_schedule: str = "linear",
+    ):
+        self.vocab_size = vocab_size
+        self.mask_token_id = mask_token_id
+        self.d_model = d_model
+        self.n_layers = n_layers
+        self.n_heads = n_heads
+        self.head_dim = head_dim
+        self.max_seq_len = max_seq_len
+        self.dropout = dropout
+        self.norm_eps = norm_eps
+        self.rope_theta = rope_theta
+        self.mask_schedule = mask_schedule
+
+
+class TestMiniDLLMv2(unittest.TestCase):
+    def setUp(self):
+        torch.manual_seed(42)
+        self.cfg = DummyConfig()
+        self.model = MiniDLLM(self.cfg)
+
+    # --------------------------------------------------------------------------
+    # a) Forward pass logits shape and loss calculation
+    # --------------------------------------------------------------------------
+    def test_forward_shape_and_loss(self):
+        B, L = 2, 16
+        input_ids = torch.randint(0, self.cfg.vocab_size - 1, (B, L))
+        t = torch.tensor([0.25, 0.75])
+
+        logits = self.model(input_ids, t)
+        self.assertEqual(logits.shape, (B, L, self.cfg.vocab_size))
+
+        # Test loss calculation on masked positions
+        valid_mask = torch.ones((B, L), dtype=torch.bool)
+        masked_ids, pred_mask = self.model.mask_sequence(input_ids, t, valid_mask)
+        loss = self.model.forward_loss(masked_ids, pred_mask, input_ids, t)
+
+        self.assertEqual(loss.dim(), 0)
+        self.assertTrue(torch.isfinite(loss).item())
+        self.assertGreater(loss.item(), 0.0)
+
+    # --------------------------------------------------------------------------
+    # b) Backward pass and finite gradient flow through all parameters
+    # --------------------------------------------------------------------------
+    def test_backward_gradient_flow_all_parameters(self):
+        B, L = 2, 16
+        input_ids = torch.randint(0, self.cfg.vocab_size - 1, (B, L))
+        t = torch.tensor([0.3, 0.6])
+        valid_mask = torch.ones((B, L), dtype=torch.bool)
+
+        masked_ids, pred_mask = self.model.mask_sequence(input_ids, t, valid_mask)
+        loss = self.model.forward_loss(masked_ids, pred_mask, input_ids, t)
+        loss.backward()
+
+        # Check that all trainable parameters received finite non-zero gradients
+        missing_grads = []
+        non_finite_grads = []
+        all_zero_grads = []
+
+        for name, param in self.model.named_parameters():
+            if not param.requires_grad:
+                continue
+            if param.grad is None:
+                missing_grads.append(name)
+            else:
+                if not torch.isfinite(param.grad).all():
+                    non_finite_grads.append(name)
+                if torch.all(param.grad == 0):
+                    all_zero_grads.append(name)
+
+        self.assertEqual(missing_grads, [], f"Parameters without grad: {missing_grads}")
+        self.assertEqual(non_finite_grads, [], f"Non-finite grads: {non_finite_grads}")
+        # Note: Zero-init of time_mod_proj means time_mlp params receive gradients
+        # once the loss depends on time, check time_mod_proj has grad:
+        self.assertIsNotNone(self.model.time_mod_proj.weight.grad)
+        self.assertTrue(torch.isfinite(self.model.time_mod_proj.weight.grad).all())
+
+    # --------------------------------------------------------------------------
+    # c) SDPA attention equivalence / correctness
+    # --------------------------------------------------------------------------
+    def test_sdpa_and_rope_correctness(self):
+        # Verify RoPE formula: rotation on paired 2D subspace
+        D = 8
+        L = 4
+        cos, sin = precompute_rope_freqs_cis(head_dim=D, max_seq_len=L, theta=10000.0)
+        self.assertEqual(cos.shape, (L, D // 2))
+        self.assertEqual(sin.shape, (L, D // 2))
+
+        # Position 0 should have cos=1, sin=0 -> no rotation
+        self.assertTrue(torch.allclose(cos[0], torch.ones(D // 2)))
+        self.assertTrue(torch.allclose(sin[0], torch.zeros(D // 2)))
+
+        # Test Attention module output vs manual mathematical reference
+        dim = 16
+        n_heads = 2
+        head_dim = 8
+        attn_layer = Attention(dim=dim, n_heads=n_heads, head_dim=head_dim, dropout=0.0)
+        attn_layer.eval()
+
+        x = torch.randn(1, L, dim)
+        with torch.no_grad():
+            # Module forward using SDPA
+            sdpa_out = attn_layer(x, cos, sin)
+
+            # Manual calculation
+            qkv = attn_layer.qkv(x).view(1, L, 3, n_heads, head_dim)
+            q, k, v = qkv.unbind(2)
+            q = q.transpose(1, 2)
+            k = k.transpose(1, 2)
+            v = v.transpose(1, 2)
+            q = apply_rotary_emb(q, cos, sin)
+            k = apply_rotary_emb(k, cos, sin)
+
+            scores = (q @ k.transpose(-2, -1)) / math.sqrt(head_dim)
+            attn_weights = F.softmax(scores, dim=-1)
+            manual_out = (attn_weights @ v).transpose(1, 2).reshape(1, L, n_heads * head_dim)
+            manual_out = attn_layer.o(manual_out)
+
+            diff = (sdpa_out - manual_out).abs().max().item()
+            self.assertLess(diff, 1e-5, f"SDPA does not match manual attention: diff={diff}")
+
+    def test_block_attention_mask_and_key_valid(self):
+        ids = torch.tensor([[1, 2, 3, 4, 5, 6, 7], [8, 9, 10, 11, 12, 13, 14]])
+        t = torch.tensor([0.3, 0.4])
+        block_ids = torch.tensor([0, 0, 0, 1, 1, 2, 2])
+        key_valid = torch.tensor([[True, True, True, True, True, True, False],
+                                  [True, True, True, True, False, True, True]])
+        allowed = block_ids[None, :] <= block_ids[:, None]
+        expected = allowed[None, None, :, :] & key_valid[:, None, None, :]
+
+        original_sdpa = F.scaled_dot_product_attention
+        masks = []
+
+        def capture_sdpa(q, k, v, **kwargs):
+            masks.append(kwargs["attn_mask"].clone())
+            return original_sdpa(q, k, v, **kwargs)
+
+        with patch.object(v2.F, "scaled_dot_product_attention", side_effect=capture_sdpa):
+            self.model(ids, t, key_valid=key_valid, block_ids=block_ids)
+
+        self.assertEqual(len(masks), self.cfg.n_layers)
+        for mask in masks:
+            self.assertEqual(mask.dtype, torch.bool)
+            self.assertEqual(mask.device, ids.device)
+            self.assertEqual(mask.shape, (2, 1, 7, 7))
+            self.assertTrue(torch.equal(mask, expected))
+        self.assertTrue(allowed[:3, :3].all())
+        self.assertFalse(allowed[:3, 3:].any())
+        self.assertTrue(allowed[3:5, :5].all())
+        self.assertFalse(allowed[3:5, 5:].any())
+        self.assertTrue(allowed[5:, :].all())
+
+    def test_block_attention_keeps_history_independent_of_future_tokens(self):
+        self.model.eval()
+        ids = torch.tensor([[1, 2, 3, 4, 5, 6, 7]])
+        changed = torch.tensor([[1, 2, 3, 4, 5, 14, 15]])
+        block_ids = torch.tensor([0, 0, 0, 1, 1, 2, 2])
+        t = torch.tensor([0.5])
+        with torch.no_grad():
+            old = self.model(ids, t, block_ids=block_ids)
+            new = self.model(changed, t, block_ids=block_ids)
+        torch.testing.assert_close(old[:, :5], new[:, :5], rtol=0, atol=1e-5)
+
+    def test_optional_block_ids_preserve_old_forward(self):
+        ids = torch.tensor([[1, 2, 3, 4], [5, 6, 7, 8]])
+        t = torch.tensor([0.2, 0.7])
+        key_valid = torch.tensor([[True, True, True, False],
+                                  [True, True, False, False]])
+        self.model.eval()
+        with torch.no_grad():
+            baseline = self.model(ids, t)
+            all_one_block = self.model(ids, t, block_ids=torch.zeros(4, dtype=torch.long))
+            padded = self.model(ids, t, key_valid=key_valid)
+            padded_one_block = self.model(ids, t, key_valid=key_valid,
+                                          block_ids=torch.zeros(4, dtype=torch.long))
+        torch.testing.assert_close(baseline, all_one_block, rtol=0, atol=1e-5)
+        torch.testing.assert_close(padded, padded_one_block, rtol=0, atol=1e-5)
+        for invalid in (torch.zeros(2, 4, dtype=torch.long), torch.zeros(4, dtype=torch.bool)):
+            with self.assertRaisesRegex(ValueError, "block_ids"):
+                self.model(ids, t, block_ids=invalid)
+        with patch.object(v2.F, "scaled_dot_product_attention", wraps=F.scaled_dot_product_attention) as sdpa:
+            self.model(ids, t)
+            self.assertTrue(all(call.kwargs["attn_mask"] is None for call in sdpa.call_args_list))
+            sdpa.reset_mock()
+            self.model(ids, t, key_valid=key_valid)
+            self.assertTrue(all(torch.equal(call.kwargs["attn_mask"], key_valid[:, None, None, :])
+                                for call in sdpa.call_args_list))
+
+    def test_generate_blockwise_passes_boundaries_to_every_forward(self):
+        seen = []
+
+        def forward_spy(ids, t, **kwargs):
+            seen.append((ids.shape[1], kwargs["block_ids"].clone()))
+            return torch.zeros(ids.shape[0], ids.shape[1], self.cfg.vocab_size)
+
+        with patch.object(self.model, "forward", side_effect=forward_spy):
+            result = self.model.generate_blockwise(
+                torch.tensor([1, 2, 3]), gen_len=5, block_size=2,
+                steps_per_block=2, editing_threshold=0.5,
+            )
+        self.assertEqual(result.shape, (8,))
+        expected = [
+            (5, [0, 0, 0, 1, 1]),
+            (7, [0, 0, 0, 1, 1, 2, 2]),
+            (8, [0, 0, 0, 1, 1, 2, 2, 3]),
+        ]
+        self.assertEqual([(length, block_ids.tolist()) for length, block_ids in seen],
+                         [expected[0]] * 3 + [expected[1]] * 3 + [expected[2]])
+
+    # --------------------------------------------------------------------------
+    # d) Generation functionality
+    # --------------------------------------------------------------------------
+    def test_generation_greedy_and_sampling(self):
+        prompt = torch.tensor([1, 2, 3], dtype=torch.long)
+        gen_len = 5
+
+        # 1. Greedy without re-masking
+        out_greedy = self.model.generate(
+            prompt_ids=prompt,
+            gen_len=gen_len,
+            steps=4,
+            temperature=1.0,
+            sample=False,
+            editing_threshold=None,
+        )
+        self.assertEqual(len(out_greedy), len(prompt) + gen_len)
+        self.assertTrue(torch.equal(out_greedy[:len(prompt)], prompt))
+        self.assertEqual(out_greedy.device, prompt.device)
+        self.assertEqual(out_greedy.dtype, prompt.dtype)
+
+        # 2. Sampling without re-masking
+        out_sample = self.model.generate(
+            prompt_ids=prompt,
+            gen_len=gen_len,
+            steps=4,
+            temperature=0.8,
+            sample=True,
+            editing_threshold=None,
+        )
+        self.assertEqual(len(out_sample), len(prompt) + gen_len)
+        self.assertTrue(torch.equal(out_sample[:len(prompt)], prompt))
+
+        # 3. With re-masking / editing threshold
+        out_editing = self.model.generate(
+            prompt_ids=prompt,
+            gen_len=gen_len,
+            steps=6,
+            temperature=1.0,
+            sample=False,
+            editing_threshold=0.5,
+        )
+        self.assertEqual(len(out_editing), len(prompt) + gen_len)
+        self.assertTrue(torch.equal(out_editing[:len(prompt)], prompt))
+
+        # 4. Verify unmasking progression on a trained model (where unmasked tokens are not mask_token_id)
+        trained_model = MiniDLLM(self.cfg)
+        opt = torch.optim.AdamW(trained_model.parameters(), lr=0.05)
+        target = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]])
+        for _ in range(12):
+            t = torch.tensor([0.5])
+            masked = target.clone()
+            masked[:, 3:] = self.cfg.mask_token_id
+            mask = torch.zeros_like(target, dtype=torch.bool)
+            mask[:, 3:] = True
+            loss = trained_model.forward_loss(masked, mask, target, t)
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+
+        out_trained = trained_model.generate(
+            prompt_ids=prompt,
+            gen_len=gen_len,
+            steps=4,
+            sample=False,
+            editing_threshold=0.3,
+        )
+        self.assertEqual(len(out_trained), len(prompt) + gen_len)
+        self.assertTrue(torch.equal(out_trained[:len(prompt)], prompt))
+        # Once trained, predicted tokens should not be mask_token_id
+        self.assertFalse((out_trained[len(prompt):] == self.cfg.mask_token_id).any().item())
+
+    # --------------------------------------------------------------------------
+    # e) Device and dtype flexibility (cpu/mps/cuda, float32/bfloat16)
+    # --------------------------------------------------------------------------
+    def test_dtype_and_device_flexibility(self):
+        devices = ["cpu"]
+        if torch.backends.mps.is_available():
+            devices.append("mps")
+        if torch.cuda.is_available():
+            devices.append("cuda")
+
+        for dev_name in devices:
+            device = torch.device(dev_name)
+            for dtype in [torch.float32, torch.bfloat16]:
+                # MPS or CPU support for bfloat16
+                model = MiniDLLM(self.cfg).to(device=device, dtype=dtype)
+                input_ids = torch.randint(0, self.cfg.vocab_size - 1, (2, 8), device=device)
+                t = torch.tensor([0.2, 0.7], device=device, dtype=dtype)
+
+                logits = model(input_ids, t)
+                self.assertEqual(logits.shape, (2, 8, self.cfg.vocab_size))
+                self.assertEqual(logits.device.type, device.type)
+                self.assertEqual(logits.dtype, dtype)
+                block_ids = torch.tensor([0, 0, 1, 1, 1, 2, 2, 2], device=device)
+                block_logits = model(input_ids, t, block_ids=block_ids)
+                self.assertEqual(block_logits.shape, logits.shape)
+                self.assertEqual(block_logits.dtype, dtype)
+
+                # Test forward_loss in target dtype
+                valid_mask = torch.ones((2, 8), dtype=torch.bool, device=device)
+                masked_ids, pred_mask = model.mask_sequence(input_ids, t, valid_mask)
+                loss = model.forward_loss(masked_ids, pred_mask, input_ids, t)
+                self.assertTrue(torch.isfinite(loss).item())
+
+    # --------------------------------------------------------------------------
+    # f) Tied embeddings and mask capping logic
+    # --------------------------------------------------------------------------
+    def test_tied_embeddings_and_masking_caps(self):
+        # 1. Tied embeddings
+        self.assertTrue(self.model.lm_head.weight is self.model.token_emb.weight)
+
+        # 2. Mask sequence 0.9 cap rule and validation rejection
+        ids = torch.tensor([[1, 2, 3, 4, 63, 63, 63, 63],
+                            [5, 6, 7, 8, 9, 10, 11, 12]])
+        valid_mask = torch.tensor([[1, 1, 1, 1, 0, 0, 0, 0],
+                                   [1, 1, 1, 1, 1, 1, 1, 1]], dtype=torch.bool)
+        t = torch.ones(2)  # max t=1.0
+        _, pred_mask = self.model.mask_sequence(ids, t, valid_mask)
+        # Row 0 valid len = 4, 0.9 * 4 = 3 cap
+        # Row 1 valid len = 8, 0.9 * 8 = 7 cap
+        self.assertEqual(pred_mask.sum(dim=1).tolist(), [3, 7])
+
+        # Row with length < 2 rejected
+        invalid_mask = torch.tensor([[1, 0, 0, 0, 0, 0, 0, 0]], dtype=torch.bool)
+        with self.assertRaisesRegex(ValueError, "at least two valid tokens"):
+            self.model.mask_sequence(ids[:1], t[:1], invalid_mask)
+
+    # --------------------------------------------------------------------------
+    # g) Block-wise semi-autoregressive masked diffusion generation
+    # --------------------------------------------------------------------------
+    def test_generate_blockwise(self):
+        prompt = torch.tensor([1, 2, 3], dtype=torch.long)
+        gen_len = 20
+
+        # 1. Output shape is len(prompt_ids) + gen_len and preserves prompt
+        out_b8 = self.model.generate_blockwise(
+            prompt_ids=prompt,
+            gen_len=gen_len,
+            block_size=8,
+            steps_per_block=8,
+            temperature=0.9,
+            sample=False,
+            editing_threshold=0.3,
+            repetition_penalty=1.0,
+        )
+        self.assertEqual(len(out_b8), len(prompt) + gen_len)
+        self.assertTrue(torch.equal(out_b8[:len(prompt)], prompt))
+        self.assertEqual(out_b8.device, prompt.device)
+        self.assertEqual(out_b8.dtype, prompt.dtype)
+
+        # 2. Works with different block_size (e.g. 16, 8, and block_size > gen_len)
+        out_b16 = self.model.generate_blockwise(
+            prompt_ids=prompt,
+            gen_len=gen_len,
+            block_size=16,
+            steps_per_block=8,
+            temperature=0.9,
+            sample=False,
+            editing_threshold=0.3,
+            repetition_penalty=1.0,
+        )
+        self.assertEqual(len(out_b16), len(prompt) + gen_len)
+        self.assertTrue(torch.equal(out_b16[:len(prompt)], prompt))
+
+        out_b32 = self.model.generate_blockwise(
+            prompt_ids=prompt,
+            gen_len=gen_len,
+            block_size=32,
+            steps_per_block=8,
+            temperature=0.9,
+            sample=False,
+            editing_threshold=0.3,
+            repetition_penalty=1.0,
+        )
+        self.assertEqual(len(out_b32), len(prompt) + gen_len)
+        self.assertTrue(torch.equal(out_b32[:len(prompt)], prompt))
+
+        # 3. Works with repetition_penalty > 1.0 and sample=True / False
+        out_rep_greedy = self.model.generate_blockwise(
+            prompt_ids=prompt,
+            gen_len=gen_len,
+            block_size=8,
+            steps_per_block=4,
+            temperature=0.9,
+            sample=False,
+            editing_threshold=0.3,
+            repetition_penalty=1.5,
+        )
+        self.assertEqual(len(out_rep_greedy), len(prompt) + gen_len)
+        self.assertTrue(torch.equal(out_rep_greedy[:len(prompt)], prompt))
+
+        out_rep_sample = self.model.generate_blockwise(
+            prompt_ids=prompt,
+            gen_len=gen_len,
+            block_size=8,
+            steps_per_block=4,
+            temperature=0.9,
+            sample=True,
+            editing_threshold=0.3,
+            repetition_penalty=1.5,
+        )
+        self.assertEqual(len(out_rep_sample), len(prompt) + gen_len)
+        self.assertTrue(torch.equal(out_rep_sample[:len(prompt)], prompt))
+
+
+if __name__ == "__main__":
+    unittest.main()

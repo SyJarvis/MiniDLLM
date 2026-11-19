@@ -1,0 +1,187 @@
+"""Single-process, immutable token cache for the v3 800M raw-line split."""
+
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import random
+import sqlite3
+import struct
+import sys
+
+import numpy as np
+import torch
+from torch.utils.data import Dataset
+
+from block_sample_v3 import build_block_sample
+
+
+VERSION = 1
+TOTAL_ROWS = 8468827
+TRAIN_ROWS = 7621944
+INDEX = struct.Struct("<QI")
+
+
+def file_sha(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as file:
+        for chunk in iter(lambda: file.read(4 * 1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def tokenizer_sha(path):
+    digest = hashlib.sha256()
+    for item in sorted(entry for entry in path.rglob("*") if entry.is_file()):
+        digest.update(str(item.relative_to(path)).encode())
+        with item.open("rb") as file:
+            for chunk in iter(lambda: file.read(4 * 1024 * 1024), b""):
+                digest.update(chunk)
+    return digest.hexdigest()
+
+
+def prepare(path, cache, data, total_rows=TOTAL_ROWS, train_rows=TRAIN_ROWS, eval_rows=256):
+    """Create once; verify and reuse complete identical caches, reject collisions."""
+    if not 0 < train_rows < total_rows or eval_rows < 1:
+        raise ValueError("invalid split or evaluation size")
+    if sys.byteorder != "little":
+        raise RuntimeError("token cache requires a little-endian host")
+    if os.path.exists(cache):
+        manifest_path = os.path.join(cache, "manifest.json")
+        if not os.path.isfile(manifest_path):
+            raise FileExistsError(f"incomplete or occupied cache directory: {cache}")
+        with open(manifest_path, encoding="utf-8") as file:
+            existing = json.load(file)
+        token_path = Path(data.config.tokenizer_path)
+        if (existing.get("version") != VERSION or existing.get("total_rows") != total_rows or
+                existing.get("train_rows") != train_rows or existing.get("eval_rows") != eval_rows or
+                existing.get("vocab_size") != data.config.vocab_size or
+                existing.get("max_seq_len") != data.config.max_seq_len or
+                existing.get("tokenizer_sha256") != tokenizer_sha(token_path) or
+                existing.get("raw_sha256") != file_sha(path) or
+                set(existing.get("file_sha256", {})) !=
+                {"train.tokens", "train.index", "holdout.tokens", "holdout.index"} or
+                any(file_sha(os.path.join(cache, name)) != sha
+                    for name, sha in existing["file_sha256"].items())):
+            raise FileExistsError(f"cache collision or corruption: {cache}")
+        return existing
+    os.mkdir(cache)
+    db = sqlite3.connect(os.path.join(cache, "seen.sqlite3"))
+    db.execute("PRAGMA synchronous=OFF")  # disposable scratch DB; manifest is published only after success
+    db.execute("PRAGMA journal_mode=OFF")
+    db.execute("CREATE TABLE seen (digest BLOB PRIMARY KEY, text BLOB NOT NULL, split INTEGER NOT NULL)")
+    counts = dict(raw_rows=0, train=0, holdout=0, invalid=0, short=0,
+                  train_duplicates=0, holdout_train_duplicates=0, holdout_duplicates=0)
+    raw_sha = hashlib.sha256()
+    text_sha = {name: hashlib.sha256() for name in ("train", "holdout")}
+    try:
+        with open(path, "rb") as source, \
+             open(os.path.join(cache, "train.tokens"), "wb") as train_tokens, \
+             open(os.path.join(cache, "train.index"), "wb") as train_index, \
+             open(os.path.join(cache, "holdout.tokens"), "wb") as eval_tokens, \
+             open(os.path.join(cache, "holdout.index"), "wb") as eval_index:
+            files = ((train_tokens, train_index), (eval_tokens, eval_index))
+            for row, raw in enumerate(source):
+                raw_sha.update(raw)
+                counts["raw_rows"] += 1
+                if row >= total_rows:
+                    continue  # still hash and count the complete source
+                name = "train" if row < train_rows else "holdout"
+                try:
+                    text = json.loads(raw)["text"]
+                    if not isinstance(text, str) or not text:
+                        raise ValueError("missing text")
+                except (ValueError, KeyError, TypeError, UnicodeDecodeError):
+                    counts["invalid"] += 1
+                    continue
+                try:
+                    encoded = text.encode("utf-8")
+                except UnicodeEncodeError:
+                    counts["invalid"] += 1
+                    continue
+                digest = hashlib.sha256(encoded).digest()
+                previous = db.execute("SELECT text, split FROM seen WHERE digest=?", (digest,)).fetchone()
+                if previous is not None:
+                    if previous[0] != encoded:
+                        raise ValueError("SHA-256 collision between distinct original texts")
+                    key = ("train_duplicates" if name == "train" else
+                           "holdout_train_duplicates" if previous[1] == 0 else "holdout_duplicates")
+                    counts[key] += 1
+                    continue
+                ids = data.encode(text, max_len=data.config.max_seq_len)
+                if len(ids) < 4:
+                    counts["short"] += 1
+                    continue
+                db.execute("INSERT INTO seen VALUES (?, ?, ?)", (digest, encoded, 0 if name == "train" else 1))
+                if row % 10000 == 0:
+                    db.commit()
+                if any(not isinstance(token, int) or token < 0 or token >= data.config.vocab_size for token in ids):
+                    raise ValueError(f"invalid token ID at raw row {row + 1}")
+                counts[name] += 1
+                text_sha[name].update(INDEX.pack(row, len(encoded)))
+                text_sha[name].update(encoded)
+                if name == "holdout" and counts[name] > eval_rows:
+                    continue
+                tokens, index = files[name == "holdout"]
+                index.write(INDEX.pack(tokens.tell() // 2, len(ids)))
+                tokens.write(np.asarray(ids, dtype="<u2").tobytes())
+            if counts["raw_rows"] != total_rows or counts["holdout"] < eval_rows or not counts["train"]:
+                raise ValueError(f"expected {total_rows} raw rows, >= {eval_rows} valid holdout; got {counts}")
+        db.close()
+        os.unlink(os.path.join(cache, "seen.sqlite3"))
+        tokenizer_dir = Path(data.config.tokenizer_path)
+        manifest = {"version": VERSION, "raw_sha256": raw_sha.hexdigest(),
+                    "text_sha256": {name: digest.hexdigest() for name, digest in text_sha.items()},
+                    "stats": counts, "train_rows": train_rows, "total_rows": total_rows,
+                    "eval_rows": eval_rows, "tokenizer_path": str(tokenizer_dir.resolve()),
+                    "tokenizer_sha256": tokenizer_sha(tokenizer_dir),
+                    "vocab_size": data.config.vocab_size, "max_seq_len": data.config.max_seq_len}
+        manifest["file_sha256"] = {}
+        for name in ("train.tokens", "train.index", "holdout.tokens", "holdout.index"):
+            manifest["file_sha256"][name] = file_sha(os.path.join(cache, name))
+        with open(os.path.join(cache, "manifest.json"), "x", encoding="utf-8") as file:
+            json.dump(manifest, file, sort_keys=True, indent=2)
+            file.flush()
+            os.fsync(file.fileno())
+        directory = os.open(cache, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+        return manifest
+    finally:
+        db.close()
+
+
+class CachedBlocks(Dataset):
+    def __init__(self, cache, split, block_size, mask_id, seed=0):
+        self.index = np.memmap(os.path.join(cache, split + ".index"), dtype=[("offset", "<u8"), ("length", "<u4")], mode="r")
+        self.tokens = np.memmap(os.path.join(cache, split + ".tokens"), dtype="<u2", mode="r")
+        self.block_size, self.mask_id, self.seed, self.epoch = block_size, mask_id, seed, 0
+
+    def __len__(self):
+        return len(self.index) * 2
+
+    def __getitem__(self, index):
+        offset, length = self.index[index // 2]
+        ids = torch.from_numpy(np.array(self.tokens[int(offset):int(offset) + int(length)], dtype=np.int64))
+        rng = random.Random((self.seed * 1000003 + self.epoch * 1000000007 + index) & ((1 << 64) - 1))
+        n = len(ids)
+        full = self.epoch % 2 == index % 2 or self.block_size == 1
+        upper = min(16, n - 1) if index % 2 == 0 else n - 1
+        if not full:
+            upper = min(upper, n - 2)
+        prefix = rng.randint(1, upper)
+        length = min(self.block_size, n - prefix)
+        positions = range(length) if full else rng.sample(range(length), rng.randint(1, length - 1))
+        return build_block_sample(ids, prefix, self.block_size, positions, self.mask_id)
+
+
+def epoch_indices(n, seed, epoch):
+    """A reproducible bijection of [0,n); no permutation array or sampler padding."""
+    rng = random.Random(seed + epoch)
+    a = rng.randrange(1, n)
+    while math.gcd(a, n) != 1:
+        a = rng.randrange(1, n)
+    return a, rng.randrange(n)
