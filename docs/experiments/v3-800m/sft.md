@@ -1,5 +1,8 @@
 # MiniDLLM v3 800M SFT 方案
 
+> 本文记录 v3 800M 首版 SFT 的设计与历史实验，使用当时的 384-token 配置和脚本路径。当前 1024-token 块因果 SFT 的缓存、训练和验收入口见 [当前训练指南](../../guides/training.md)。
+> 旧脚本按当时的文件名引用。整理前的实现可用 `git show archive/pre-layout-20261119:pretrain_v3.py` 查看。
+
 更新日期：2026-11-18。
 
 ## 1. 状态与范围
@@ -12,7 +15,7 @@
 - 用户已确定：**直接支持多轮对话，单轮是多轮的特例**，不维护两套训练流程。
 - 最初基线阶段尚未确定训练规模、超参数和排期；现有用户授权范围内的实际 SFT 配置见第 11 节。本文不是额外的训练授权，不授权预训练 epoch2。
 
-当前进展见 [roadmap.md](roadmap.md)。
+当前进展见 [路线图](../../roadmap.md)。
 
 ## 2. 数据现状
 
@@ -169,10 +172,10 @@ L_b = (-ln(0.8) - ln(0.5)) / 2 ≈ 0.458
 
 可复用的代码基础：
 
-- [`block_sample_v3.py`](block_sample_v3.py) 的 `build_block_sample`：构造干净前缀与当前加噪 block，返回原始标签、预测掩码、时间条件和有效长度。
-- [`pretrain_v3.py`](pretrain_v3.py) 的 `collate_blocks`：构造批次及 padding 有效性标记。
+- `block_sample_v3.py` 的 `build_block_sample`：构造干净前缀与当前加噪 block，返回原始标签、预测掩码、时间条件和有效长度。
+- `pretrain_v3.py` 的 `collate_blocks`：构造批次及 padding 有效性标记。
 - 同文件的 `block_loss`：同位置 masked-token 交叉熵，先按样本平均，再按 batch 平均。
-- [`pretrain_v3_800m_ddp.py`](pretrain_v3_800m_ddp.py)：当前 800M 配置和分布式训练基础。
+- `pretrain_v3_800m_ddp.py`：当前 800M 配置和分布式训练基础。
 
 现有通用 block 构造函数不了解对话角色或回答边界。SFT 数据管线必须先正确确定历史、回答与 block 范围，不能直接复用预训练的任意文本窗口采样。
 
