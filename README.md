@@ -2,7 +2,7 @@
 
 一个小型 **扩散语言模型（Diffusion LLM）** 教学/原型项目，采用 **离散掩码扩散 + 双向注意力 + 时间条件** 架构，目标是打通 **Pretrain → SFT → LoRA → RL** 全链路。
 
-> 当前状态：**预训练已完成并验证**（v2，21.6M 参数，可生成连贯中文）。
+> 当前状态：**预训练已完成并验证**（v1，21.6M 参数，可生成连贯中文）。
 
 ---
 
@@ -49,13 +49,18 @@
 ```bash
 python pretrain.py \
     --max_rows 500000 \
-    --max_steps 20000 \
-    --batch_size 64 \
+    --epochs 2 \
+    --batch_size 32 \
     --device cuda \
     --data_path /path/to/pretrain_t2t.jsonl \
-    --out out/pretrain_v2.pt \
+    --out out/pretrain_500000rows_2ep.pt \
     --use_wandb --wandb_project minidllm
 ```
+
+每轮随机重排并无放回遍历样本，保留不足 32 条的尾批；默认学习率为 3e-4。可选 `--max_steps` 可限制总更新步数、提前停止。输出文件若已存在（包括显式指定 `--out`），训练会拒绝覆盖，需选择新路径。
+
+v1 权重沿用训练时的历史文件名 `out/pretrain_v2.pt`，生成测试和诊断脚本也使用该路径。
+下方训练日志是历史 v1 记录，不代表上述新结构 2 epoch 实验的结果。
 
 ### 生成测试
 

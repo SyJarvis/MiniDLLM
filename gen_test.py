@@ -1,13 +1,13 @@
-"""Quick generation test for DiffLLM (run in container)."""
+"""Quick generation test for MiniDLLM (run in container)."""
 import torch
 
-from config import DiffLLMConfig
-from data import DiffLLMData
-from model import DiffLLM
+from config import MiniDLLMConfig
+from data import MiniDLLMData
+from model import MiniDLLM
 
-cfg = DiffLLMConfig(device="cuda")
-data = DiffLLMData(cfg)
-model = DiffLLM(cfg).to(cfg.device)
+cfg = MiniDLLMConfig(device="cuda")
+data = MiniDLLMData(cfg)
+model = MiniDLLM(cfg).to(cfg.device)
 ckpt = "/mnt/data2/reexen_datasets/llm_training/MindDiffLLM/out/pretrain_v2.pt"
 model.load_state_dict(torch.load(ckpt, map_location="cuda"))
 model.eval()

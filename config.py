@@ -1,17 +1,17 @@
-"""DiffLLM configuration — a small LLaDA-style masked-diffusion language model."""
+"""MiniDLLM configuration — a small LLaDA-style masked-diffusion language model."""
 from dataclasses import dataclass
 
 
 @dataclass
-class DiffLLMConfig:
+class MiniDLLMConfig:
     # Architecture
     vocab_size: int = 6401            # 6400 BPE + 1 mask token
     mask_token_id: int = 6400
-    d_model: int = 384
+    d_model: int = 768
     n_layers: int = 8
-    n_heads: int = 6
-    head_dim: int = 64
-    max_seq_len: int = 256
+    n_heads: int = 8
+    head_dim: int = 96
+    max_seq_len: int = 384
     dropout: float = 0.0
     norm_eps: float = 1e-6
 

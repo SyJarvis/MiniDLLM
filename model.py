@@ -1,10 +1,10 @@
-"""DiffLLM — a small LLaDA-style masked-diffusion language model.
+"""MiniDLLM — a small LLaDA-style masked-diffusion language model.
 
-v2 changes (fix marginal collapse):
+v1 design (fix marginal collapse seen in an earlier experiment):
 - Time conditioning: a scalar t (mask fraction) is embedded and added to hidden
   states, so the model knows how hard the denoising task is.
 - Mask fraction capped at 0.9 (avoid degenerate fully-masked examples).
-- Slightly larger capacity (d_model=384, 8 layers).
+- Current default capacity: d_model=768, 8 layers (v1 used d_model=384).
 """
 import math
 
@@ -71,7 +71,7 @@ class Block(nn.Module):
         return x
 
 
-class DiffLLM(nn.Module):
+class MiniDLLM(nn.Module):
     def __init__(self, config):
         super().__init__()
         self.config = config
@@ -112,21 +112,25 @@ class DiffLLM(nn.Module):
 
     # ---- Masking utilities ----
     @torch.no_grad()
-    def mask_sequence(self, input_ids, t):
-        """Mask a random subset of positions (capped at 0.9 of length).
-        Returns (masked_ids, mask) where mask=True marks positions to predict.
+    def mask_sequence(self, input_ids, t, valid_mask):
+        """Mask valid positions only (capped at 0.9 of each row's valid length).
+        Returns (masked_ids, prediction_mask) where True marks prediction targets.
         """
-        B, L = input_ids.shape
-        cap = int(0.9 * L)
-        mask = torch.zeros_like(input_ids, dtype=torch.bool)
-        for b in range(B):
-            n_mask = min(int(round(t[b].item() * L)), cap)
-            if n_mask > 0:
-                idx = torch.randperm(L, device=input_ids.device)[:n_mask]
-                mask[b, idx] = True
+        prediction_mask = torch.zeros_like(input_ids, dtype=torch.bool)
+        for b in range(input_ids.size(0)):
+            valid_positions = valid_mask[b].nonzero(as_tuple=True)[0]
+            length = valid_positions.numel()
+            if length < 2:
+                raise ValueError("pretrain requires at least two valid tokens per row")
+            cap = int(0.9 * length)
+            n_mask = max(1, min(int(round(t[b].item() * length)), cap))
+            selected = valid_positions[
+                torch.randperm(length, device=input_ids.device)[:n_mask]
+            ]
+            prediction_mask[b, selected] = True
         masked_ids = input_ids.clone()
-        masked_ids[mask] = self.config.mask_token_id
-        return masked_ids, mask
+        masked_ids[prediction_mask] = self.config.mask_token_id
+        return masked_ids, prediction_mask
 
     def sample_t(self, B, device):
         t = torch.rand(B, device=device)

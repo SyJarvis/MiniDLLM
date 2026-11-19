@@ -1,7 +1,7 @@
-"""Pretrain DiffLLM with masked-diffusion objective.
+"""Pretrain MiniDLLM with masked-diffusion objective.
 
 Usage:
-  python diffllm/pretrain.py --max_rows 20000 --max_steps 300 --batch_size 16
+  python pretrain.py --max_rows 500000 --batch_size 32 --epochs 2
 """
 import argparse
 import math
@@ -9,6 +9,7 @@ import os
 import time
 
 import torch
+from torch.utils.data import DataLoader
 
 try:
     import wandb
@@ -16,9 +17,9 @@ try:
 except Exception:
     _HAS_WANDB = False
 
-from config import DiffLLMConfig
-from data import DiffLLMData, collate_pretrain
-from model import DiffLLM
+from config import MiniDLLMConfig
+from data import MiniDLLMData, collate_pretrain
+from model import MiniDLLM
 
 
 def build_optimizer(model, cfg):
@@ -39,96 +40,117 @@ def build_optimizer(model, cfg):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--max_rows", type=int, default=20000)
-    ap.add_argument("--max_steps", type=int, default=300)
-    ap.add_argument("--batch_size", type=int, default=16)
+    ap.add_argument("--max_rows", type=int, default=500000)
+    ap.add_argument("--max_steps", type=int, default=None)
+    ap.add_argument("--batch_size", type=int, default=32)
+    ap.add_argument("--epochs", type=int, default=2)
     ap.add_argument("--lr", type=float, default=None)
     ap.add_argument("--out", type=str, default=None)
     ap.add_argument("--device", type=str, default="auto")
     ap.add_argument("--data_path", type=str, default=None)
     ap.add_argument("--use_wandb", action="store_true")
-    ap.add_argument("--wandb_project", type=str, default="diffllm")
+    ap.add_argument("--wandb_project", type=str, default="minidllm")
     ap.add_argument("--wandb_run", type=str, default=None)
     args = ap.parse_args()
 
-    cfg = DiffLLMConfig(max_steps=args.max_steps, batch_size=args.batch_size,
+    if args.max_rows <= 0 or args.batch_size <= 0 or args.epochs <= 0:
+        ap.error("--max_rows, --batch_size and --epochs must be positive")
+    if args.max_steps is not None and args.max_steps <= 0:
+        ap.error("--max_steps must be positive")
+
+    cfg = MiniDLLMConfig(max_steps=args.max_steps, batch_size=args.batch_size,
                         device=args.device)
     if args.lr:
         cfg.lr = args.lr
     if args.out:
         cfg.pretrain_ckpt = args.out
+    else:
+        cfg.pretrain_ckpt = os.path.join(
+            cfg.out_dir, f"pretrain_{args.max_rows}rows_{args.epochs}ep.pt")
+    if os.path.exists(cfg.pretrain_ckpt):
+        ap.error(f"checkpoint already exists: {cfg.pretrain_ckpt}; choose a new --out")
     torch.manual_seed(cfg.seed)
-    os.makedirs(cfg.out_dir, exist_ok=True)
 
     data_path = args.data_path or cfg.data_path
     print(f"[data] loading up to {args.max_rows} rows from {data_path}")
-    data = DiffLLMData(cfg)
+    data = MiniDLLMData(cfg)
     seqs = data.pretrain_sequences(data_path=data_path, max_rows=args.max_rows)
     print(f"[data] {len(seqs)} sequences")
+    if not seqs:
+        ap.error("no training sequences found")
+    loader = DataLoader(seqs, batch_size=cfg.batch_size, shuffle=True,
+                        collate_fn=lambda batch: collate_pretrain(
+                            batch, cfg.mask_token_id, cfg.max_seq_len))
+    total = args.epochs * len(loader)
+    if args.max_steps is not None:
+        total = min(total, args.max_steps)
 
-    model = DiffLLM(cfg).to(cfg.device)
+    model = MiniDLLM(cfg).to(cfg.device)
     n_params = sum(p.numel() for p in model.parameters())
-    print(f"[model] DiffLLM params = {n_params/1e6:.2f}M on {cfg.device}")
+    print(f"[model] MiniDLLM params = {n_params/1e6:.2f}M on {cfg.device}")
 
     if args.use_wandb:
         if not _HAS_WANDB:
             print("[wandb] package not installed; continuing without wandb")
         else:
-            run_name = args.wandb_run or f"diffllm-{args.max_steps}steps"
+            run_name = args.wandb_run or f"minidllm-{total}steps"
             wandb.init(project=args.wandb_project, name=run_name, mode="offline",
                        config={"d_model": cfg.d_model, "n_layers": cfg.n_layers,
                                "n_heads": cfg.n_heads, "vocab_size": cfg.vocab_size,
                                "max_seq_len": cfg.max_seq_len, "params": n_params,
                                "max_rows": args.max_rows, "max_steps": args.max_steps,
+                               "epochs": args.epochs, "total_steps": total,
                                "batch_size": cfg.batch_size, "lr": cfg.lr,
                                "mask_schedule": cfg.mask_schedule})
 
     opt = build_optimizer(model, cfg)
-    L = cfg.max_seq_len
-    total = cfg.max_steps
     t0 = time.time()
     running = 0.0
 
-    for step in range(total):
-        # random batch
-        idx = torch.randint(0, len(seqs), (cfg.batch_size,))
-        batch = [seqs[i] for i in idx.tolist()]
-        ids, mask = collate_pretrain(batch, cfg.mask_token_id, L)
-        ids, mask = ids.to(cfg.device), mask.to(cfg.device)
+    step = 0
+    for epoch in range(args.epochs):
+        for ids, valid_mask in loader:
+            ids, valid_mask = ids.to(cfg.device), valid_mask.to(cfg.device)
 
-        # sample t and mask a subset
-        t = model.sample_t(cfg.batch_size, cfg.device)
-        masked_ids, mask = model.mask_sequence(ids, t)
+            # sample t and mask a subset
+            t = model.sample_t(len(ids), cfg.device)
+            masked_ids, prediction_mask = model.mask_sequence(ids, t, valid_mask)
 
-        # lr: linear warmup then cosine decay
-        if step < cfg.warmup_steps:
-            lr = cfg.lr * (step + 1) / cfg.warmup_steps
-        else:
-            prog = (step - cfg.warmup_steps) / max(1, total - cfg.warmup_steps)
-            lr = cfg.lr * 0.5 * (1.0 + math.cos(math.pi * prog))
-        for g in opt.param_groups:
-            g["lr"] = lr
+            # lr: linear warmup then cosine decay
+            if step < cfg.warmup_steps:
+                lr = cfg.lr * (step + 1) / cfg.warmup_steps
+            else:
+                prog = (step - cfg.warmup_steps) / max(1, total - cfg.warmup_steps)
+                lr = cfg.lr * 0.5 * (1.0 + math.cos(math.pi * prog))
+            for g in opt.param_groups:
+                g["lr"] = lr
 
-        opt.zero_grad(set_to_none=True)
-        loss = model.forward_loss(masked_ids, mask, ids, t)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
-        opt.step()
-        running += loss.item()
+            opt.zero_grad(set_to_none=True)
+            loss = model.forward_loss(masked_ids, prediction_mask, ids, t)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
+            opt.step()
+            running += loss.item()
+            step += 1
 
-        if (step + 1) % cfg.log_every == 0:
-            avg = running / cfg.log_every
-            running = 0.0
-            el = time.time() - t0
-            print(f"step {step+1}/{total} loss {avg:.4f} lr {lr:.2e} "
-                  f"({el:.1f}s)", flush=True)
-            if args.use_wandb and _HAS_WANDB:
-                wandb.log({"loss": avg, "lr": lr, "step": step + 1})
+            if step % cfg.log_every == 0:
+                avg = running / cfg.log_every
+                running = 0.0
+                el = time.time() - t0
+                print(f"step {step}/{total} loss {avg:.4f} lr {lr:.2e} "
+                      f"({el:.1f}s)", flush=True)
+                if args.use_wandb and _HAS_WANDB:
+                    wandb.log({"loss": avg, "lr": lr, "step": step})
 
-        if (step + 1) % 10000 == 0:
-            os.makedirs(os.path.dirname(cfg.pretrain_ckpt) or ".", exist_ok=True)
-            torch.save(model.state_dict(), cfg.pretrain_ckpt)
-            print(f"[save] periodic checkpoint @ step {step+1}", flush=True)
+            if step % 10000 == 0:
+                os.makedirs(os.path.dirname(cfg.pretrain_ckpt) or ".", exist_ok=True)
+                torch.save(model.state_dict(), cfg.pretrain_ckpt)
+                print(f"[save] periodic checkpoint @ step {step}", flush=True)
+
+            if step >= total:
+                break
+        if step >= total:
+            break
 
     # save
     os.makedirs(os.path.dirname(cfg.pretrain_ckpt) or ".", exist_ok=True)

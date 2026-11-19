@@ -1,4 +1,4 @@
-"""Data loading for DiffLLM. Reuses the MindLM BPE tokenizer.
+"""Data loading for MiniDLLM. Reuses the MindLM BPE tokenizer.
 
 Pretrain corpus: jsonl lines of {"text": "..."} (e.g. pretrain_t2t.jsonl).
 """
@@ -8,7 +8,7 @@ import torch
 from transformers import AutoTokenizer
 
 
-class DiffLLMData:
+class MiniDLLMData:
     def __init__(self, config):
         self.config = config
         self.tokenizer = AutoTokenizer.from_pretrained(
@@ -21,15 +21,18 @@ class DiffLLMData:
             ids = ids[:max_len]
         return ids
 
-    def pretrain_sequences(self, data_path=None, max_rows=None, max_len=None):
-        """Load pretrain sequences from a jsonl file of {"text": ...} lines."""
+    def pretrain_sequences(self, data_path=None, max_rows=None, max_len=None,
+                           start_row=0):
+        """Load sequences from raw JSONL rows [start_row, start_row + max_rows)."""
         data_path = data_path or self.config.data_path
         max_len = max_len or self.config.max_seq_len
         seqs = []
         with open(data_path, "r", encoding="utf-8") as f:
             for i, line in enumerate(f):
-                if max_rows is not None and i >= max_rows:
+                if max_rows is not None and i >= start_row + max_rows:
                     break
+                if i < start_row:
+                    continue
                 line = line.strip()
                 if not line:
                     continue
