@@ -1,0 +1,38 @@
+# v3-stable 扩模型组任务单（2026-11-13）
+
+**状态：截至 2026-11-16 11:50:46 +08:00，本组训练 exit 0，31,250/31,250 步完成；共享离线评测与固定生成网格均 exit 0（结果见末节）。** 仅增大模型规模，原始训练行仍为前 500,000 行，2 epoch；新模型从零初始化，不继承旧 checkpoint。下方启动记录保留 09:27 时的历史观测与失败尝试，不代表当前状态；尚未形成四组完整结论。
+
+## 输入、资源、产物
+
+- 共同参考 v3-stable 前 500k / 2ep：`/home/runke/minidllm-v3-stable-20261113-500k/out/pretrain_v3_stable_500k_2ep.pt`；对应日志和 `v3_block_decode_grid_20261113.json` 先登记实际路径、版本与哈希，只读保存。参考参数量约 100M（`config.py` 原始尺寸 `d_model=768, n_layers=8, n_heads=8, head_dim=96, max_seq_len=384`；准确值以实例化统计为准）。其旧留出从第 500,001 原始行开始，不能用来比较双扩组 loss。
+- 数据 `/home/runke/MiniDLLM/data/pretrain_t2t.jsonl`：8,468,827 原始行、预期 SHA-256 `31efc9a6fa7430769c0e78cde1c8ec0273ac7bbad20614c0ee58bccef327cc9d`；原始前 500,000 行为训练候选，去重/无效过滤后有效数以日志为准。tokenizer 固定 `/home/runke/MiniDLLM/mindlm_tokenizer`；启动前只读复算数据哈希、行数、tokenizer 文件清单/哈希，不符不启动。不可使用 `config.py` 默认的 `/mnt/data2/...` tokenizer。
+- 独占 **GPU1、GPU2 两卡**，不动 GPU0、GPU3、GPU4，也不占其它组显存/CPU 进程；先协调确认两卡归本组且可用，繁忙则等待，不杀进程。隔离目录建议 `/home/runke/minidllm-scale-model-20261113/`：`code/` 固定快照、`out/pretrain_v3_scale_model_500k_2ep.pt`（含 `.epoch1/.epoch2`）、`logs/`、`eval/`。启动前确认所有新目标路径不存在，不覆盖基线/其它组产物。
+
+## 启动前门禁
+
+1. 固定 `pretrain_v3.py`、`block_sample_v3.py`、`config.py`、`data.py`、`pretrain_v2.py`、`model/minidllm_v2.py` 及依赖的**独立代码快照**，逐项记 SHA-256、环境、命令、seed；不得在共享工作树跑并发训练。`pretrain_v3.py` 已实现动态 `--max_rows` 分割、输出预存检查及非有限值 fail-fast，但没有模型尺寸命令行参数，也没有 DDP/多卡训练入口；只在本组隔离快照内设置新模型参数和 tokenizer 路径。冻结结构参数（含 vocab/mask id、d_model、层数、头数、head_dim、FFN 宽度、RoPE、max_seq_len、dropout、norm eps、权重绑定），核算 `sum(p.numel() for p in model.parameters())`，保存可复建的 config 与哈希；交给双扩组使用**同一结构**。`ffn_hidden_dim` 需与模型构造/ checkpoint config 一致；代码默认是 `4*d_model`，变更必须显式记录。
+2. 两卡必须是真实**数据并行**（每卡各有模型副本且梯度同步，训练样本不重复采样），全局 optimizer batch **64**，2 epoch 的 optimizer 更新数按有效去重样本×2 窗口/epoch 对齐；已记录每卡微批 16、累积 2，显存须结合正式训练监控核验。`pretrain_v3.py` 原单进程 loader/优化器不能仅靠分配两张 Docker GPU 变为 DDP；独立快照的 DDP 脚本仍须核验 rank 分片、每 epoch shuffle/随机窗口、末批归一化、梯度同步与只在 rank0 保存，确认每个样本每 epoch 恰好两个窗口及等价全局 batch 语义；未通过则停，**不得偷偷改用 GPU0 或单卡冒称双卡**。容量已有运行中显存观测，峰值/持续稳定性待核验。
+3. 保持 v3 目标块 16、短前缀（≤16）/长前缀随机窗口、全掩/部分掩交替、micro16（若无法在两卡容量下成立须显式报告偏差）、全局 64、lr=1e-4、warmup=200 更新、clip=1.0、AdamW 原分组、2 epoch，不设 `--max_steps`。不做独立 GPU 小样本容量/finite 预检；以正式训练首步 finite loss/grad_norm 和运行中显存、吞吐日志核验，不修改优化参数。若需改变优化超参先同步决策、另标实验，不可改后仍称只变模型。正式训练参数为 `--max_rows 500000 --holdout_rows 256 --block_size 16 --epochs 2 --lr 1e-4 --rope_theta 10000`：内置留出从原始第 500,001 行起，仅用于本组 finite eval；实际启动见下方记录。
+
+## 同口径评测与验收
+
+与 [数据组任务单](scale-data-only-20261113.md) 和 [双扩组任务单](scale-data-model-20261113.md) 使用同一份**训练启动后生成、现已存在但非预注册**的留出原文清单：`/home/runke/minidllm-scale-data-20261113/eval/shared_holdout_post2m_256_20261116.jsonl`，SHA-256 `da8c60e544ba6cf43c3be5830a9d7be820d5355ea8aa784c93371f3ef65cdceb`；评测前仍须复核哈希和筛选步骤。从原始第 2,000,001 行起，按 `text` 原文 UTF-8 SHA-256 去重，排除前 2m 训练候选中相同原文，跳过无效、空、tokenize <4 的样本，取前 256 个有效样本；记录行号、可复原原文文件/哈希、数据哈希、筛选代码及 tokenizer 哈希与可重放筛选步骤，验证 256 条相互不重复且不在 500k/2m 训练文本里。参考 checkpoint 也必须在这份清单上**重新评测**；旧基线留出 loss 不能与 2m 两组比较。`pretrain_v3.py` 内置 holdout 随 `max_rows` 移动；本组 500k 后的内置留出可能与两组 2m 训练文本重合，只用于训练后 finite eval，不能以它代替共同离线评测。
+
+锁定 `BlockDataset` / `collate_blocks` / `block_loss` 的评测版本、抽样种子与可重放窗口/掩码，分别给出短/长及全/部分 loss 与样本数、两种 epoch parity 和总混合 loss，所有值 finite。生成固定旧四 prompt `人工智能`、`量子计算是`、`中国的首都是`、`春天的景色`，加新固定事实 prompt `水的化学式是`；核对 `v3_block_decode_grid_20261113.json` 的旧口径如有差别先记录/冻结统一 prompt。固定 `generate_blockwise(gen_len=32, block_size=16, steps_per_block=16, temperature=1.0, sample=True, repetition_penalty=1.0, editing_threshold=None)`，seed 20261112、20261113、20261114，逐 seed×prompt 重设 RNG，保存原始 token/解码文本、定义明确的重复比、keyword 代理指标及人工事实/重复判断；不把 keyword 当正确率，AR tokenizer 不同不可当严格同模型对照。评测脚本/模型 checkpoint/路径/版本/seed 均归档。
+
+验收需正式运行 exit 0、每 epoch 及最终 checkpoint 存在、按 checkpoint config 重建模型并 `load_state_dict(..., strict=True)` 成功、`step` 与有效数据及全局 batch 相符、loss/grad_norm/所有参数 finite、共享 eval finite、固定 prompt 的逐 seed 生成及长短/全部分指标齐全。报告实际卡号、并行方式/有效全局 batch/吞吐和峰值显存、新结构 config 与实测参数量、代码/数据/tokenizer 哈希、日志、错误及中断状态；不满足则仍为待完成。
+
+## 启动记录（2026-11-16，待后续核验）
+
+- 约 09:22 在 `h100-04` 建立隔离目录 `/home/runke/minidllm-scale-model-20261113`；仅 `code/` 文件复制自数据组稳定版快照，数据与 tokenizer 在 Docker 容器内只读挂载 `/home/runke/MiniDLLM`，并未复制。训练前数据、文本和 4 个 tokenizer 文件哈希均已只读复算确认；数据 SHA-256 `31efc9a6fa7430769c0e78cde1c8ec0273ac7bbad20614c0ee58bccef327cc9d`，原始 8,468,827 行。独立训练脚本 `code/pretrain_v3_scale_ddp.py` SHA-256 `5f5f75e4e4dd690b33b65a9e04d5b3df2d8b0226ea86a3d1b28de0bb01cbd14a`；共享代码各文件及 tokenizer 的逐项哈希清单仍须归档，本记录不将启动前 GPU/容量/finite 小预检记为已通过。
+- 从零初始化的共同模型配置：`cfg.n_layers=16`、`d_model=768`、`n_heads=8`、`head_dim=96`、FFN 3072，记录参数量 194,326,272。每 GPU microbatch 16、累积 2、两卡全局 batch 64，lr `1e-4`、warmup 200、clip 1、2 epoch、前 500,000 原始行、内置 holdout 256；实际有效训练行数和最终更新数须以日志/checkpoint 为准。正式训练日志已观测 step 370/31,250；checkpoint 元数据预期包括 `max_rows`、`ddp_world_size`、`seed`、global batch，待产物核验。
+- Docker 使用 `--gpus '"device=1,2"' --network none --shm-size 1g --entrypoint torchrun`，入口参数 `--nnodes=1 --nproc_per_node=2 --master_addr=127.0.0.1 --master_port=29621`；目标 `out/pretrain_v3_scale_model_500k_2ep.pt`，记录位置 `logs/train.log`、`logs/train.exit`、`logs/run.sh`、`logs/launch.txt`。首次未正确引用逗号分隔的 `--gpus` 参数在训练前被 Docker 拒绝（rc 125，归档 `logs/train.failed-docker125.log`）；第二次在 `--network none` 下使用 `--standalone` 卡在容器主机名解析，数据加载前停止（退出 137，归档 `logs/train.failed-rendezvous137.log`）。最终改用 loopback rendezvous，约 09:22:44 启动 launcher PID 1564259。
+- 约 09:23:40 两个 worker 存活、正在 CPU 读取/tokenize；GPU1、GPU2 各约 527 MiB。至 09:27:11 CST，正式训练日志已到 step 370/31,250、loss 14.5963；GPU1 18,627 MiB / 96%，GPU2 23,803 MiB / 98%。**已观测训练更新，尚未确认 checkpoint/exit 0 或训练完成。** `logs/run.sh` 此轮 launcher PID 1564259；`logs/train.exit` 暂存上一次失败的 137，并非此轮退出码，判定本次结果必须结合 launcher PID、启动时间及相应 `train.log`。
+- 共同离线评测已有评测工具 SHA-256 `2c983dfd186c31dfe97ab9eb9a2fb6a3688847d4cdaab8d82ac064fc0ce87888` 和基线 8-prompt grid probe；这些既不代表本组评测完成，也不能把训练后冻结的共享留出称作预注册。
+
+## 训练完成与评测结果（2026-11-16）
+
+- `h100-04` 正式训练于 2026-11-16T11:50:46+08:00 exit 0，完成 31,250/31,250 步；训练使用前 500,000 原始行、256 条内部留出，epoch1、epoch2 和 final checkpoint 均存在。最终 checkpoint `/home/runke/minidllm-scale-model-20261113/out/pretrain_v3_scale_model_500k_2ep.pt`，SHA-256 `9e5e80424fc24a4cc8c5a00e4737779412898f7b6aa1132677bdee5276f9e9cc`；按 checkpoint 配置 `strict=True` 加载成功，121 个张量均 finite，参数量 194,326,272，16 层；元数据 `max_rows=500000`、`ddp_world_size=2`、`global_batch_size=64`。内置留出 loss 为 4.7663 / 4.7217，仅供本组观察 finite，不与其它组的留出 loss 比较。
+- 共享离线评测 exit 0：清单 `/home/runke/minidllm-scale-data-20261113/eval/shared_holdout_post2m_256_20261116.jsonl`，SHA-256 `da8c60e544ba6cf43c3be5830a9d7be820d5355ea8aa784c93371f3ef65cdceb`；Python seed 20261116，256 样本 × 2 epoch parity × 2 窗口，共 1,024 项。结果 `/home/runke/minidllm-scale-model-20261113/eval/scale_model_shared_holdout_20261116.json`，SHA-256 `1eee754273f8d2ff7263b4cfa5147f81f2fee5223c0e579e3947dca5de4571fd`。同口径 overall loss：重新评测的基线 5.893743999302387，本组 5.791177840903401（低约 1.74%），数据 2m 组 5.10568748600781；本组 epoch parity 0/1 分别为 5.782417763024569 / 5.799937918782234，计数 1,024，数值均 finite。基线重评与此前记录相差 <1e-6（浮点精度），清单 SHA、协议和计数一致，**不声称逐位相同**。
+- 固定生成：8 prompt × 3 seed，`gen_len=32`、`block_size=16`、`steps_per_block=16`、`temperature=1`、`sample=True`、`repetition_penalty=1`、`editing_threshold=None`。新扫描记录 `/home/runke/minidllm-scale-model-20261113/logs/scale_model_decode_grid_20261116.json` exit 0，192 条记录，SHA-256 `7d3d94b0a76d7a0b023ef11e8001f1075a90f5e984444acb8b31ef7d94bb5736`。按 24 个输出统计，旧基线/本组 rep3 均值 0.1681 / 0.0833，非零重复 19/24 / 19/24；keyword 代理命中 1/15 / 3/15，**不是正确率**。中国、法国、日本首都与月球的直接事实回答，每题 3 seed 均为 0 正确；水的化学式三次输出中两次混杂或错误，一次相对正确地给出 H2O；仍有大量离题及乱码中文。
+- 边界：该共享留出在训练启动后才生成，并非预注册；固定 prompt 数量少，重复率下降和 keyword 代理变化不证明生成质量，亦不能据此声称接近 AR。双扩组仍待完成，以上仅为只扩模型组的结果，不构成四组完整结论；启动记录中“尚未完成/尚未评测”仅描述当时的时间截面。
