@@ -14,6 +14,9 @@ class MiniDLLMConfig:
     max_seq_len: int = 384
     dropout: float = 0.0
     norm_eps: float = 1e-6
+    use_qk_norm: bool = True
+    partial_rotary_factor: float = 0.5
+    tie_word_embeddings: bool = False
 
     # Data / tokenizer
     tokenizer_path: str = "/mnt/data2/reexen_datasets/llm_training/MindDiffLLM/mindlm_tokenizer"

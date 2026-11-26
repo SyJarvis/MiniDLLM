@@ -1,19 +1,20 @@
 """MiniDLLM v2 — 增强版 LLaDA 风格离散掩码扩散语言模型 (Masked Diffusion Language Model).
 
 相比 v1 的核心架构升级 (参考 docs/思考.md 与 docs/MODEL_COMPARISON.md):
-1. 旋转位置编码 (RoPE, Rotary Position Embedding):
+1. 部分旋转位置编码 (Partial RoPE):
    - 替代原有的固定/可学习绝对位置嵌入 (Absolute Position Embedding)。
    - 支持外推与相对位置感知，支持配置 rope_theta (例如默认 10000.0 或长文本 1e6)。
+   - 默认旋转每头前 50% 维度，剩余维度原样保留。
 2. 原生高效双向自注意力 (Efficient Bidirectional SDPA):
    - 采用 PyTorch 原生 `F.scaled_dot_product_attention`，自动利用 FlashAttention /
      Memory-Efficient Attention 内核，大幅降低内存占用与加速注意力计算。
-   - 保留离散扩散模型的无因果掩码 (Bidirectional) 全局可见特性。
+   - Q/K 分头后先做 RMSNorm，再应用 RoPE；显式块掩码控制可见范围。
 3. 多层自适应时间调制 (Multi-layer Adaptive Time Conditioning / adaLN 风格):
    - 替代 v1 仅在 Layer 0 输入端单一加和 t_emb 的设计。
    - 使用时间 MLP 将时间标量 t 投影后，为每个 Transformer Block 提供细粒度的尺度与偏置
      调制参数 (scale & shift modulation)，使每一层都能感知当前的加噪/去噪难度。
 4. 规范继承与一致性:
-   - 保持 RMSNorm、SwiGLU 门控前馈网络、权重绑定 (tied embeddings: `lm_head.weight = token_emb.weight`)。
+   - 保持 RMSNorm、SwiGLU 门控前馈网络，Embedding 与 LM Head 默认独立。
    - 保留预训练掩码逻辑 `mask_sequence` (0.9 有效长度截断与至少 2 个 token 的边界检查)
      以及基于掩码位置的交叉熵损失 `forward_loss`。
 5. 增强型迭代精炼生成算法 (Iterative Refinement with Editing / Re-masking):
@@ -84,6 +85,7 @@ def precompute_rope_freqs_cis(
     max_seq_len: int,
     theta: float = 10000.0,
     device: Optional[torch.device] = None,
+    partial_rotary_factor: float = 0.5,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """预先计算 RoPE 旋转位置编码所需的 cos 与 sin 缓存表.
 
@@ -92,22 +94,25 @@ def precompute_rope_freqs_cis(
         m = 0, 1, ..., max_seq_len - 1
         freqs_{m, i} = m * theta_i
     参数:
-        head_dim: 每个注意力头的维度 D (必须为偶数)
+        head_dim: 每个注意力头的完整维度
         max_seq_len: 支持的最大序列长度 L
         theta: 基频底数 (默认 10000.0, 扩大可扩展长文本上下文)
         device: 计算设备
+        partial_rotary_factor: 参与旋转的前缀比例，旋转维度 D 必须为正偶数
     返回:
-        cos: 形状为 (max_seq_len, head_dim // 2)
-        sin: 形状为 (max_seq_len, head_dim // 2)
+        cos: 形状为 (max_seq_len, rotary_dim // 2)
+        sin: 形状为 (max_seq_len, rotary_dim // 2)
     """
-    assert head_dim % 2 == 0, f"head_dim ({head_dim}) 必须为偶数以应用 RoPE"
-    # 生成指数步长: [0, 2, 4, ..., head_dim - 2]
-    dim_indices = torch.arange(0, head_dim, 2, dtype=torch.float32, device=device)
-    # 计算波长衰减频率 freqs: (head_dim // 2,)
-    freqs = 1.0 / (theta ** (dim_indices / head_dim))
+    if not math.isfinite(partial_rotary_factor) or not 0 < partial_rotary_factor <= 1:
+        raise ValueError("partial_rotary_factor must be finite and in (0, 1]")
+    rotary_dim = int(head_dim * partial_rotary_factor)
+    if rotary_dim <= 0 or rotary_dim % 2:
+        raise ValueError("partial_rotary_factor must produce a positive even rotary_dim")
+    dim_indices = torch.arange(0, rotary_dim, 2, dtype=torch.float32, device=device)
+    freqs = 1.0 / (theta ** (dim_indices / rotary_dim))
     # 生成时间序列步长 t: (max_seq_len,)
     t = torch.arange(max_seq_len, dtype=torch.float32, device=device)
-    # 外积得到位置角度表: (max_seq_len, head_dim // 2)
+    # 外积得到位置角度表: (max_seq_len, rotary_dim // 2)
     freqs = torch.outer(t, freqs)
     return torch.cos(freqs), torch.sin(freqs)
 
@@ -121,29 +126,33 @@ def apply_rotary_emb(
 
     张量形状变换:
         x: (B, num_heads, L, head_dim)
-        cos, sin: (L, head_dim // 2) 或预先裁剪好的对应长度切片
+        cos, sin: (L, rotary_dim // 2) 或预先裁剪好的对应长度切片
     计算方式:
-        将 head_dim 切分为相邻配对分量 (x1, x2) = (x[..., 0::2], x[..., 1::2])
+        将前 rotary_dim 维切分为相邻配对分量，剩余维度原样保留
         旋转变换矩阵为 [[cos, -sin], [sin, cos]]:
             x1_rot = x1 * cos - x2 * sin
             x2_rot = x1 * sin + x2 * cos
         随后重新交错合并为 (B, num_heads, L, head_dim)
     """
     B, H, L, D = x.shape
-    # 裁剪到当前输入长度 L, 并扩展维度以便广播: (1, 1, L, D // 2)
+    rotary_dim = cos.shape[-1] * 2
+    if (cos.shape != sin.shape or cos.ndim != 2 or cos.shape[0] < L
+            or not 0 < rotary_dim <= D):
+        raise ValueError("RoPE cache must cover the sequence and fit the head dimension")
+    # 裁剪到当前输入长度，并广播到每个 batch 和注意力头。
     cos = cos[:L].unsqueeze(0).unsqueeze(0).to(dtype=x.dtype, device=x.device)
     sin = sin[:L].unsqueeze(0).unsqueeze(0).to(dtype=x.dtype, device=x.device)
 
     # 交错切片: 偶数与奇数索引
-    x1 = x[..., 0::2]
-    x2 = x[..., 1::2]
+    x1 = x[..., :rotary_dim:2]
+    x2 = x[..., 1:rotary_dim:2]
 
     # 旋转计算
     out1 = x1 * cos - x2 * sin
     out2 = x1 * sin + x2 * cos
 
-    # 重新在最后一维交错拼回: stack(dim=-1) -> (B, H, L, D // 2, 2) -> flatten -> (B, H, L, D)
-    return torch.stack([out1, out2], dim=-1).flatten(-2)
+    rotated = torch.stack([out1, out2], dim=-1).flatten(-2)
+    return torch.cat((rotated, x[..., rotary_dim:]), dim=-1)
 
 
 # ==============================================================================
@@ -154,18 +163,21 @@ class Attention(nn.Module):
     """基于 PyTorch 原生 scaled_dot_product_attention (SDPA) 的双向多头自注意力.
 
     设计特点:
-    - 结合 RoPE 旋转位置编码。
-    - 扩散模型使用双向全向感知 (无因果因果下三角掩码 is_causal=False)。
+    - 分头后的 Q/K RMSNorm 与 Partial RoPE。
+    - 通过显式 attention mask 支持块间单向、块内双向注意力。
     - 原生 F.scaled_dot_product_attention 会在 CUDA 上自动启用 FlashAttention-2 /
       Memory-Efficient Attention，极大优化显存与吞吐量。
     """
-    def __init__(self, dim: int, n_heads: int, head_dim: int, dropout: float = 0.0):
+    def __init__(self, dim: int, n_heads: int, head_dim: int, dropout: float = 0.0,
+                 use_qk_norm: bool = True, norm_eps: float = 1e-6):
         super().__init__()
         self.n_heads = n_heads
         self.head_dim = head_dim
         self.dropout = dropout
         # 融合投影 Q, K, V
         self.qkv = nn.Linear(dim, 3 * n_heads * head_dim, bias=False)
+        self.q_norm = RMSNorm(head_dim, eps=norm_eps) if use_qk_norm else nn.Identity()
+        self.k_norm = RMSNorm(head_dim, eps=norm_eps) if use_qk_norm else nn.Identity()
         # 输出线性层
         self.o = nn.Linear(n_heads * head_dim, dim, bias=False)
 
@@ -180,7 +192,7 @@ class Attention(nn.Module):
         """前向传播:
         输入:
             x: (B, L, dim)
-            cos, sin: (max_seq_len, head_dim // 2)
+            cos, sin: (max_seq_len, rotary_dim // 2)
         输出:
             out: (B, L, dim)
         """
@@ -201,7 +213,9 @@ class Attention(nn.Module):
         k = k.transpose(1, 2)
         v = v.transpose(1, 2)
 
-        # 2. 注入 RoPE 旋转位置编码 (注意仅对 Q 和 K 施加，不改动 V)
+        # 2. 逐头 Q/K RMSNorm 使用 FP32 统计，再旋转前缀维度；V 保持不变。
+        q = self.q_norm(q.float()).to(dtype=q.dtype)
+        k = self.k_norm(k.float()).to(dtype=k.dtype)
         q = apply_rotary_emb(q, cos, sin)
         k = apply_rotary_emb(k, cos, sin)
 
@@ -241,10 +255,12 @@ class Block(nn.Module):
     调制参数来源:
         由 MiniDLLM 的全局时间模块对每个 block 独立投影输出 (scale_attn, shift_attn, scale_ffn, shift_ffn)。
     """
-    def __init__(self, dim: int, n_heads: int, head_dim: int, hidden_dim: int, dropout: float = 0.0):
+    def __init__(self, dim: int, n_heads: int, head_dim: int, hidden_dim: int, dropout: float = 0.0,
+                 use_qk_norm: bool = True, norm_eps: float = 1e-6):
         super().__init__()
         self.norm1 = RMSNorm(dim)
-        self.attn = Attention(dim, n_heads, head_dim, dropout=dropout)
+        self.attn = Attention(dim, n_heads, head_dim, dropout=dropout,
+                              use_qk_norm=use_qk_norm, norm_eps=norm_eps)
         self.norm2 = RMSNorm(dim)
         self.ffn = SwiGLU(dim, hidden_dim)
         self.dropout = nn.Dropout(dropout)
@@ -264,7 +280,7 @@ class Block(nn.Module):
         """前向传播:
         输入:
             x: (B, L, dim)
-            cos, sin: (max_seq_len, head_dim // 2) RoPE 位置表
+            cos, sin: (max_seq_len, rotary_dim // 2) RoPE 位置表
             scale_attn, shift_attn: (B, 1, dim) 时间条件缩放与偏置 (Attention 前)
             scale_ffn, shift_ffn: (B, 1, dim) 时间条件缩放与偏置 (FFN 前)
         返回:
@@ -291,8 +307,8 @@ class MiniDLLM(nn.Module):
     """MiniDLLM v2 — 小型高效离散掩码扩散语言模型.
 
     关键架构特点:
-    - 词嵌入 (Token Embedding) 与输出头 (LM Head) 权重共享绑定 (Tied Embedding).
-    - RoPE 旋转位置编码替代绝对位置编码，支持长序列外推与灵活基频 rope_theta.
+    - 词嵌入 (Token Embedding) 与输出头 (LM Head) 默认使用独立权重。
+    - Q/K RMSNorm 后应用 Partial RoPE，默认旋转每头前 50% 维度。
     - 双向高效注意力 (Bidirectional SDPA)，充分发挥现代 GPU 硬件算力.
     - 每层独立的自适应时间调制 (Per-block adaLN modulation)，模型深度感知去噪阶段.
     - 保持掩码上限 0.9 与健壮边界保护，集成支持重掩码与编辑阈值的迭代生成能力.
@@ -302,6 +318,10 @@ class MiniDLLM(nn.Module):
         self.config = config
         self.d_model = config.d_model
         self.n_layers = config.n_layers
+        self.partial_rotary_factor = getattr(config, "partial_rotary_factor", 0.5)
+        self.block_time_mode = getattr(config, "block_time_mode", "global")
+        if self.block_time_mode not in ("global", "clean_history"):
+            raise ValueError("block_time_mode must be 'global' or 'clean_history'")
 
         # 1. 词嵌入
         self.token_emb = nn.Embedding(config.vocab_size, config.d_model)
@@ -312,6 +332,7 @@ class MiniDLLM(nn.Module):
             head_dim=config.head_dim,
             max_seq_len=config.max_seq_len,
             theta=rope_theta,
+            partial_rotary_factor=self.partial_rotary_factor,
         )
         self.register_buffer("rope_cos", cos, persistent=False)
         self.register_buffer("rope_sin", sin, persistent=False)
@@ -341,15 +362,18 @@ class MiniDLLM(nn.Module):
                 head_dim=config.head_dim,
                 hidden_dim=ffn_hidden_dim,
                 dropout=getattr(config, "dropout", 0.0),
+                use_qk_norm=getattr(config, "use_qk_norm", True),
+                norm_eps=getattr(config, "norm_eps", 1e-6),
             )
             for _ in range(config.n_layers)
         ])
 
-        # 5. 输出归一化与 LM Head (Tied Embeddings)
+        # 5. 输出归一化与独立 LM Head
         norm_eps = getattr(config, "norm_eps", 1e-6)
         self.norm_f = RMSNorm(config.d_model, eps=norm_eps)
         self.lm_head = nn.Linear(config.d_model, config.vocab_size, bias=False)
-        self.lm_head.weight = self.token_emb.weight  # 共享权重
+        if getattr(config, "tie_word_embeddings", False):
+            self.lm_head.weight = self.token_emb.weight
 
     def _get_rope_cache(self, L: int, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
         """获取并按需动态扩展 RoPE 缓存表 (支持超出预设 max_seq_len 时的外推扩展)."""
@@ -361,6 +385,7 @@ class MiniDLLM(nn.Module):
                 max_seq_len=target_len,
                 theta=rope_theta,
                 device=device,
+                partial_rotary_factor=self.partial_rotary_factor,
             )
             self.rope_cos = cos
             self.rope_sin = sin
@@ -405,19 +430,26 @@ class MiniDLLM(nn.Module):
         # 2. 获取 RoPE 旋转位置编码 cos/sin 缓存
         cos, sin = self._get_rope_cache(L, device)
 
-        # 3. 计算多层时间调制参数
-        # t: (B,) -> (B, 1) -> time_mlp -> (B, time_hidden_dim)
-        t_feat = self.time_mlp(t.unsqueeze(-1).to(dtype=x.dtype))
-        # time_mods: (B, n_layers, 4, d_model)
-        time_mods = self.time_mod_proj(t_feat).view(B, self.n_layers, 4, self.d_model)
+        # Project each row's active time once; all finished blocks share t=0.
+        times = t.reshape(B, 1).to(dtype=x.dtype)
+        active_block = None
+        if self.block_time_mode == "clean_history":
+            if block_ids is None:
+                raise ValueError("clean_history requires block_ids")
+            valid_blocks = blocks if key_valid is None else blocks.masked_fill(
+                ~key_valid, torch.iinfo(blocks.dtype).min)
+            active_block = blocks == valid_blocks.amax(dim=1, keepdim=True)
+            if key_valid is not None:
+                active_block = active_block & key_valid
+            times = torch.cat((times, times.new_zeros((1, 1))))
+        time_mods = self.time_mod_proj(self.time_mlp(times)).view(-1, self.n_layers, 4, self.d_model)
 
         # 4. 逐层 Transformer Block 计算
         for l_idx, blk in enumerate(self.blocks):
-            # 提取该层特定的 4 个时间调制参数: 各为 (B, 1, d_model)
-            scale_attn = time_mods[:, l_idx, 0, :].unsqueeze(1)
-            shift_attn = time_mods[:, l_idx, 1, :].unsqueeze(1)
-            scale_ffn = time_mods[:, l_idx, 2, :].unsqueeze(1)
-            shift_ffn = time_mods[:, l_idx, 3, :].unsqueeze(1)
+            mods = time_mods[:B, l_idx].unsqueeze(1)
+            if active_block is not None:
+                mods = torch.where(active_block[..., None, None], mods, time_mods[-1, l_idx])
+            scale_attn, shift_attn, scale_ffn, shift_ffn = mods.unbind(dim=2)
 
             x = blk(
                 x=x,

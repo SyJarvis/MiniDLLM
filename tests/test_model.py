@@ -8,11 +8,13 @@ c) SDPA attention equivalence / correctness vs exact mathematical reference.
 d) Generation functionality (both with and without re-masking / editing threshold,
    greedy and sampling).
 e) Device and dtype flexibility (cpu/mps/cuda, float32/bfloat16).
-f) Tied embedding weight verification and mask_sequence capping rules.
+f) Independent embedding/output weights and mask_sequence capping rules.
 """
 
+import io
 import math
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -110,21 +112,28 @@ class TestMiniDLLM(unittest.TestCase):
         # once the loss depends on time, check time_mod_proj has grad:
         self.assertIsNotNone(self.model.time_mod_proj.weight.grad)
         self.assertTrue(torch.isfinite(self.model.time_mod_proj.weight.grad).all())
+        for layer in self.model.blocks:
+            for norm in (layer.attn.q_norm, layer.attn.k_norm):
+                self.assertGreater(norm.weight.grad.abs().sum().item(), 0.0)
+        for weight in (self.model.token_emb.weight, self.model.lm_head.weight):
+            self.assertGreater(weight.grad.abs().sum().item(), 0.0)
+        self.assertNotEqual(self.model.token_emb.weight.grad.data_ptr(),
+                            self.model.lm_head.weight.grad.data_ptr())
 
     # --------------------------------------------------------------------------
     # c) SDPA attention equivalence / correctness
     # --------------------------------------------------------------------------
     def test_sdpa_and_rope_correctness(self):
-        # Verify RoPE formula: rotation on paired 2D subspace
         D = 8
         L = 4
+        rotary_dim = D // 2
         cos, sin = precompute_rope_freqs_cis(head_dim=D, max_seq_len=L, theta=10000.0)
-        self.assertEqual(cos.shape, (L, D // 2))
-        self.assertEqual(sin.shape, (L, D // 2))
+        self.assertEqual(cos.shape, (L, rotary_dim // 2))
+        self.assertEqual(sin.shape, (L, rotary_dim // 2))
 
         # Position 0 should have cos=1, sin=0 -> no rotation
-        self.assertTrue(torch.allclose(cos[0], torch.ones(D // 2)))
-        self.assertTrue(torch.allclose(sin[0], torch.zeros(D // 2)))
+        self.assertTrue(torch.allclose(cos[0], torch.ones(rotary_dim // 2)))
+        self.assertTrue(torch.allclose(sin[0], torch.zeros(rotary_dim // 2)))
 
         # Test Attention module output vs manual mathematical reference
         dim = 16
@@ -135,6 +144,10 @@ class TestMiniDLLM(unittest.TestCase):
 
         x = torch.randn(1, L, dim)
         with torch.no_grad():
+            # Unequal coordinate scales distinguish normalization before RoPE
+            # from applying normalization after rotation.
+            attn_layer.q_norm.weight.copy_(torch.linspace(0.5, 1.2, D))
+            attn_layer.k_norm.weight.copy_(torch.linspace(1.3, 0.6, D))
             # Module forward using SDPA
             sdpa_out = attn_layer(x, cos, sin)
 
@@ -144,8 +157,22 @@ class TestMiniDLLM(unittest.TestCase):
             q = q.transpose(1, 2)
             k = k.transpose(1, 2)
             v = v.transpose(1, 2)
-            q = apply_rotary_emb(q, cos, sin)
-            k = apply_rotary_emb(k, cos, sin)
+            q = q / (q.square().mean(-1, keepdim=True) + attn_layer.q_norm.eps).sqrt()
+            k = k / (k.square().mean(-1, keepdim=True) + attn_layer.k_norm.eps).sqrt()
+            q = q * attn_layer.q_norm.weight
+            k = k * attn_layer.k_norm.weight
+
+            # Independent dense rotation matrices. The untouched suffix uses
+            # identity blocks; frequencies use rotary_dim rather than head_dim.
+            rotations = torch.eye(D).repeat(L, 1, 1)
+            for pos in range(L):
+                for coordinate in range(0, rotary_dim, 2):
+                    angle = pos * 10000.0 ** (-coordinate / rotary_dim)
+                    c, s = math.cos(angle), math.sin(angle)
+                    rotations[pos, coordinate:coordinate + 2, coordinate:coordinate + 2] = (
+                        torch.tensor([[c, -s], [s, c]]))
+            q = torch.einsum("lij,bhlj->bhli", rotations, q)
+            k = torch.einsum("lij,bhlj->bhli", rotations, k)
 
             scores = (q @ k.transpose(-2, -1)) / math.sqrt(head_dim)
             attn_weights = F.softmax(scores, dim=-1)
@@ -154,6 +181,67 @@ class TestMiniDLLM(unittest.TestCase):
 
             diff = (sdpa_out - manual_out).abs().max().item()
             self.assertLess(diff, 1e-5, f"SDPA does not match manual attention: diff={diff}")
+
+    def test_partial_rope_preserves_suffix_and_rotating_norm(self):
+        x = torch.randn(2, 3, 7, 8)
+        for factor in (0.5, 1.0):
+            with self.subTest(factor=factor):
+                dim = int(x.size(-1) * factor)
+                cos, sin = precompute_rope_freqs_cis(8, 7, partial_rotary_factor=factor)
+                actual = apply_rotary_emb(x, cos, sin)
+                self.assertTrue(torch.equal(actual[..., dim:], x[..., dim:]))
+                self.assertTrue(torch.equal(actual[:, :, 0], x[:, :, 0]))
+                torch.testing.assert_close(actual[..., :dim].square().sum(-1),
+                                           x[..., :dim].square().sum(-1))
+                self.assertFalse(torch.equal(actual[:, :, 1:, :dim], x[:, :, 1:, :dim]))
+
+    def test_partial_rope_cache_extension_matches_full_length_cache(self):
+        cfg = DummyConfig(max_seq_len=2)
+        model = MiniDLLM(cfg).eval()
+        reference = MiniDLLM(DummyConfig(max_seq_len=16)).eval()
+        reference.load_state_dict(model.state_dict(), strict=True)
+        initial_cos, initial_sin = model.rope_cos.clone(), model.rope_sin.clone()
+        ids, t = torch.arange(9)[None], torch.tensor([0.5])
+        with torch.no_grad():
+            actual, expected = model(ids, t), reference(ids, t)
+        self.assertEqual(model.rope_cos.shape, (9, cfg.head_dim // 4))
+        self.assertTrue(torch.equal(model.rope_cos[:2], initial_cos))
+        self.assertTrue(torch.equal(model.rope_sin[:2], initial_sin))
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    def test_invalid_partial_rope_configuration_is_rejected(self):
+        for factor in (0.0, -0.5, 1.5, 0.1, 0.375, float("nan"), float("inf")):
+            with self.subTest(factor=factor):
+                cfg = DummyConfig()
+                cfg.partial_rotary_factor = factor
+                with self.assertRaises(ValueError):
+                    MiniDLLM(cfg)
+
+    def test_architecture_checkpoint_roundtrip(self):
+        from minidllm.sft import model_config
+
+        cfg = DummyConfig()
+        cfg.ffn_hidden_dim = cfg.d_model * 4
+        config = model_config(cfg)
+        self.assertEqual({key: config[key] for key in
+                          ("use_qk_norm", "partial_rotary_factor", "tie_word_embeddings")},
+                         dict(use_qk_norm=True, partial_rotary_factor=0.5, tie_word_embeddings=False))
+        model = MiniDLLM(cfg).eval()
+        checkpoint = io.BytesIO()
+        torch.save(dict(config=config, model_state_dict=model.state_dict()), checkpoint)
+        checkpoint.seek(0)
+        saved = torch.load(checkpoint, weights_only=True)
+        restored = MiniDLLM(SimpleNamespace(**saved["config"])).eval()
+        restored.load_state_dict(saved["model_state_dict"], strict=True)
+        self.assertIsNot(restored.token_emb.weight, restored.lm_head.weight)
+        ids, t = torch.tensor([[1, 2, 63, 4]]), torch.tensor([0.5])
+        with torch.no_grad():
+            torch.testing.assert_close(model(ids, t), restored(ids, t), rtol=0, atol=0)
+
+        old_state = {key: value for key, value in saved["model_state_dict"].items()
+                     if ".q_norm." not in key and ".k_norm." not in key}
+        with self.assertRaisesRegex(RuntimeError, "Missing key"):
+            restored.load_state_dict(old_state, strict=True)
 
     def test_block_attention_mask_and_key_valid(self):
         ids = torch.tensor([[1, 2, 3, 4, 5, 6, 7], [8, 9, 10, 11, 12, 13, 14]])
@@ -366,11 +454,15 @@ class TestMiniDLLM(unittest.TestCase):
                 self.assertTrue(torch.isfinite(loss).item())
 
     # --------------------------------------------------------------------------
-    # f) Tied embeddings and mask capping logic
+    # f) Independent embeddings and mask capping logic
     # --------------------------------------------------------------------------
-    def test_tied_embeddings_and_masking_caps(self):
-        # 1. Tied embeddings
-        self.assertTrue(self.model.lm_head.weight is self.model.token_emb.weight)
+    def test_independent_embeddings_and_masking_caps(self):
+        self.assertIsNot(self.model.lm_head.weight, self.model.token_emb.weight)
+        self.assertNotEqual(self.model.lm_head.weight.data_ptr(), self.model.token_emb.weight.data_ptr())
+        original_embedding = self.model.token_emb.weight.detach().clone()
+        with torch.no_grad():
+            self.model.lm_head.weight.add_(1)
+        self.assertTrue(torch.equal(self.model.token_emb.weight, original_embedding))
 
         # 2. Mask sequence 0.9 cap rule and validation rejection
         ids = torch.tensor([[1, 2, 3, 4, 63, 63, 63, 63],

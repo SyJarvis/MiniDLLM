@@ -39,6 +39,9 @@ def test_first_sft_from_block_pretrain_is_bounded_and_resumable(tmp_path, monkey
     assert end["initialization"] == "epoch1_weights_only_fresh_optimizer"
     assert end["pretrain_recipe"] == "block_causal_1024" and "parent_step" not in end
     assert end["config"]["max_seq_len"] == 1024 and end["init_sha256"] == trainer.file_sha(initial)
+    assert end["config"]["use_qk_norm"] is True
+    assert end["config"]["partial_rotary_factor"] == 0.5
+    assert end["config"]["tie_word_embeddings"] is False
     assert end["resume_contract"]["total_steps"] == end["resume_contract"]["sft_steps"] == 3
     assert end["optimizer_state_dict"]["param_groups"][0]["lr"] == trainer.lr_at(2, .01, 1, 4)
     assert end["eval_loss"] > 0

@@ -93,6 +93,21 @@ def test_strict_init_provenance(tmp_path):
             trainer.validate_initialization(invalid, cfg, manifest)
 
 
+@pytest.mark.parametrize("field,value", [("use_qk_norm", False),
+                                         ("partial_rotary_factor", 1.0),
+                                         ("tie_word_embeddings", True)])
+def test_initialization_rejects_old_or_different_attention_architecture(tmp_path, field, value):
+    _, manifest, *_ = make_cache(tmp_path)
+    cfg = tiny_cfg()
+    saved = initial_checkpoint(cfg, manifest)
+    saved["config"][field] = value
+    with pytest.raises(ValueError, match="architecture/config"):
+        trainer.validate_initialization(saved, cfg, manifest)
+    del saved["config"][field]
+    with pytest.raises(ValueError, match="architecture/config"):
+        trainer.validate_initialization(saved, cfg, manifest)
+
+
 def test_modes_no_model_and_required_cli(tmp_path, capsys):
     cache, manifest, raw, tokenizer, settings = make_cache(tmp_path)
     with mock.patch.object(trainer, "MiniDLLM") as factory:

@@ -30,7 +30,11 @@ CONFIG_KEYS = ("vocab_size", "mask_token_id", "d_model", "n_layers", "n_heads", 
 
 
 def model_config(cfg):
-    return {key: getattr(cfg, key) for key in CONFIG_KEYS}
+    values = {key: getattr(cfg, key) for key in CONFIG_KEYS}
+    values.update(use_qk_norm=getattr(cfg, "use_qk_norm", True),
+                  partial_rotary_factor=getattr(cfg, "partial_rotary_factor", 0.5),
+                  tie_word_embeddings=getattr(cfg, "tie_word_embeddings", False))
+    return values
 
 
 def validate_initialization(saved, cfg, manifest, *, pretrain_recipe=None):

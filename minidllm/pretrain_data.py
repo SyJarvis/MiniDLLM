@@ -24,13 +24,20 @@ BLOCK_CAUSAL_SIZE = 16
 TOTAL_ROWS = 8468827
 TRAIN_ROWS = 7621944
 INDEX = struct.Struct("<QI")
+INDEX_DTYPE = [("offset", "<u8"), ("length", "<u4")]
+CACHE_FILES = ("train.tokens", "train.index", "holdout.tokens", "holdout.index")
+PARQUET_CACHE_VERSION = 3
 
 
 def file_sha(path):
-    digest = hashlib.sha256()
     with open(path, "rb") as file:
-        for chunk in iter(lambda: file.read(4 * 1024 * 1024), b""):
-            digest.update(chunk)
+        return stream_sha(file)
+
+
+def stream_sha(file):
+    digest = hashlib.sha256()
+    for chunk in iter(lambda: file.read(4 * 1024 * 1024), b""):
+        digest.update(chunk)
     return digest.hexdigest()
 
 
@@ -186,8 +193,16 @@ def prepare(path, cache, data, total_rows=TOTAL_ROWS, train_rows=TRAIN_ROWS, eva
 
 class CachedBlocks(Dataset):
     def __init__(self, cache, split, block_size, mask_id, seed=0, recipe="legacy"):
-        self.index = np.memmap(os.path.join(cache, split + ".index"), dtype=[("offset", "<u8"), ("length", "<u4")], mode="r")
-        self.tokens = np.memmap(os.path.join(cache, split + ".tokens"), dtype="<u2", mode="r")
+        manifest_path = Path(cache) / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
+        dtype = "<u2"
+        if manifest.get("version") == PARQUET_CACHE_VERSION:
+            if (manifest.get("token_dtype") != "<u4" or manifest.get("mask_id") != mask_id
+                    or manifest.get("pretrain_recipe") != recipe):
+                raise ValueError("Parquet cache token type, mask or recipe mismatch")
+            dtype = "<u4"
+        self.index = np.memmap(os.path.join(cache, split + ".index"), dtype=INDEX_DTYPE, mode="r")
+        self.tokens = np.memmap(os.path.join(cache, split + ".tokens"), dtype=dtype, mode="r")
         self.block_size, self.mask_id, self.seed, self.epoch = block_size, mask_id, seed, 0
         if recipe not in ("legacy", BLOCK_CAUSAL_RECIPE) or (recipe == BLOCK_CAUSAL_RECIPE and block_size != BLOCK_CAUSAL_SIZE):
             raise ValueError("invalid pretraining recipe or block size")
