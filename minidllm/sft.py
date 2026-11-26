@@ -5,6 +5,7 @@ import json
 import math
 import os
 import random
+from types import SimpleNamespace
 
 import numpy as np
 from contextlib import nullcontext
@@ -130,7 +131,7 @@ def require_finite(value, message):
 
 def train_epoch(model, optimizer, dataset, cfg, *, batch_size, global_batch_size,
                 epoch, step, total_steps, max_steps=None, sample_cursor=0, on_update=None,
-                on_metrics=None, pilot_end=None, short_sampler=None):
+                on_metrics=None, pilot_end=None, short_sampler=None, fixed_lr=None):
     """Keep the single-process update groups, permutation and sample-mean objective."""
     rank, world = distributed_info()
     dataset.epoch = epoch
@@ -166,7 +167,8 @@ def train_epoch(model, optimizer, dataset, cfg, *, batch_size, global_batch_size
         if world > 1:
             dist.all_reduce(weighted)
         # The final update reaches the built-in 10% floor after linear warmup.
-        lr = lr_at(step, cfg.lr, cfg.warmup_steps, total_steps, min_lr_ratio=0.1)
+        lr = fixed_lr if fixed_lr is not None else lr_at(
+            step, cfg.lr, cfg.warmup_steps, total_steps, min_lr_ratio=0.1)
         for group in optimizer.param_groups:
             group["lr"] = lr
         norm = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip, error_if_nonfinite=True)
@@ -240,6 +242,11 @@ def main(argv=None):
     horizons.add_argument("--sft_steps", type=int, metavar="N",
                           help="start first SFT from block_causal_1024 pretrain epoch1, with a fresh "
                                "N-update schedule, and evaluate/save .stepN at completion")
+    horizons.add_argument("--extend_to_epoch", metavar="SOURCE_SFT",
+                          help="continue a completed bounded SFT checkpoint through its first eligible "
+                               "epoch, retaining Adam/RNG/cursor at its terminal learning-rate floor")
+    parser.add_argument("--eval_every", type=int, default=0,
+                        help="full fixed evaluation interval during extend_to_epoch; 0 means epoch end only")
     parser.add_argument("--save_every", type=int, default=1000)
     parser.add_argument("--keep_last", type=int, default=3)
     parser.add_argument("--wandb_project")
@@ -264,6 +271,14 @@ def main(argv=None):
     if args.max_steps is not None and (args.mode != "train" or args.max_steps < 1):
         parser.error("max_steps requires train and a positive update limit")
     bounded_steps = args.stage_steps if args.stage_steps is not None else args.sft_steps
+    if args.extend_to_epoch:
+        if (args.mode != "train" or args.epochs != 1 or args.max_steps is not None or args.pilot_steps
+                or args.attention_mode != "block_causal" or args.tail_mode != "fixed_visible"
+                or args.short_answer_every or args.max_seq_len != BLOCK_CAUSAL_CONTEXT):
+            parser.error("extend_to_epoch requires natural block_causal fixed_visible training, "
+                         "epochs 1 and the existing 1024 context, without pilot_steps/max_steps")
+    if args.eval_every < 0 or (args.eval_every and not args.extend_to_epoch):
+        parser.error("eval_every must be nonnegative and requires extend_to_epoch")
     if bounded_steps is not None:
         if (args.mode != "train" or bounded_steps < 1 or args.max_steps is not None or args.pilot_steps
                 or args.attention_mode != "block_causal" or args.tail_mode != "fixed_visible"
@@ -317,16 +332,18 @@ def main(argv=None):
             or not math.isfinite(args.weight_decay) or args.weight_decay < 0
             or not math.isfinite(args.grad_clip) or args.grad_clip <= 0):
         parser.error("invalid explicit training hyperparameters")
-    if args.max_seq_len is not None and (bounded_steps is None
+    if args.max_seq_len is not None and (bounded_steps is None and not args.extend_to_epoch
                                          or args.max_seq_len != manifest["settings"]["max_seq_len"]):
-        parser.error("train max_seq_len requires stage_steps/sft_steps and must match the cache")
-    if args.sft_steps is not None and (args.max_seq_len != BLOCK_CAUSAL_CONTEXT or
+        parser.error("train max_seq_len requires stage_steps/sft_steps/extend_to_epoch and must match the cache")
+    if (args.sft_steps is not None or args.extend_to_epoch) and (args.max_seq_len != BLOCK_CAUSAL_CONTEXT or
                                        manifest["settings"]["block_size"] != BLOCK_CAUSAL_SIZE):
         parser.error("sft_steps requires a 1024-context cache with 16-token answer blocks")
     if any(getattr(args, name) is not None for name in ("data_path", "tokenizer_path",
            "block_size", "eval_fraction", "reasoning_policy", "tool_policy", "long_context_policy")):
         parser.error("train uses immutable cache settings; do not pass prepare options")
     protect_outputs(args.init, args.out, args.epochs, args.cache, args.resume)
+    if args.extend_to_epoch:
+        protect_outputs(args.extend_to_epoch, args.out, args.epochs, args.cache, args.extend_to_epoch)
     train, heldout = (SFTBlocks(args.cache, split, manifest, block_causal=args.attention_mode == "block_causal",
                                 tail_mode=args.tail_mode) for split in ("train", "eval"))
     if not len(train) or not len(heldout):
@@ -335,6 +352,8 @@ def main(argv=None):
     total_steps = args.epochs * math.ceil(manifest["stats"]["train_blocks"] / args.global_batch_size)
     if bounded_steps is not None:
         total_steps = bounded_steps
+    elif args.extend_to_epoch:
+        total_steps = math.ceil(len(train) / args.global_batch_size)
     last_requested = bounded_steps or max(args.pilot_steps, default=0)
     if last_requested > args.epochs * math.ceil(len(train) / args.global_batch_size):
         parser.error("requested training steps exceed available updates on eligible training blocks")
@@ -495,6 +514,47 @@ def validate_resume(saved, contract, samples):
         raise ValueError("invalid resume RNG state") from exc
 
 
+def extension_contract(saved, args, cfg, manifest, initial_sha, source_sha, world, samples):
+    """Authorize one completed bounded SFT stage to finish its original data epoch."""
+    previous = saved.get("resume_contract", {})
+    if not isinstance(previous, dict):
+        raise ValueError("extension source requires a resume contract")
+    source_steps = previous.get("sft_steps")
+    if (type(source_steps) is not int or source_steps < 1 or args.epochs != 1
+            or args.attention_mode != "block_causal" or args.tail_mode != "fixed_visible"
+            or args.short_answer_every or args.max_seq_len != cfg.max_seq_len
+            or cfg.max_seq_len != BLOCK_CAUSAL_CONTEXT):
+        raise ValueError("extension requires a completed natural 1024-context first SFT stage")
+    source_args = SimpleNamespace(**vars(args))
+    source_args.sft_steps, source_args.stage_steps = source_steps, None
+    source_args.extend_to_epoch, source_args.eval_every = None, 0
+    original = resume_contract(source_args, cfg, manifest, initial_sha, world, source_steps)
+    validate_resume(saved, original, samples)
+    if (saved["step"] != source_steps or saved["epoch"] != 0
+            or not 0 < saved["sample_cursor"] < samples
+            or source_steps <= args.warmup_steps
+            or saved.get("config") != model_config(cfg) or saved.get("manifest") != manifest
+            or saved.get("cache_fingerprint") != manifest["fingerprint"]
+            or saved.get("init_sha256") != initial_sha
+            or not isinstance(saved.get("eval_loss"), (int, float))
+            or not math.isfinite(saved["eval_loss"])):
+        raise ValueError("extension source is not a completed bounded stage with matching provenance and cursor")
+    fixed_lr = original["lr"] * original["min_lr_ratio"]
+    groups = saved["optimizer_state_dict"].get("param_groups", [])
+    if (not math.isfinite(fixed_lr) or fixed_lr <= 0 or not groups
+            or any(not math.isclose(group.get("lr", float("nan")), fixed_lr, rel_tol=1e-12, abs_tol=0.0)
+                   for group in groups)):
+        raise ValueError("extension source optimizer LR must match the completed stage floor")
+    target_step = math.ceil(samples / args.global_batch_size)
+    contract = resume_contract(args, cfg, manifest, initial_sha, world, target_step)
+    contract.update(lr_schedule="constant_after_sft", eval_every=getattr(args, "eval_every", 0),
+                    extension=dict(version=1, source_sha256=source_sha, source_contract=original,
+                                   source_step=saved["step"], source_epoch=saved["epoch"],
+                                   source_sample_cursor=saved["sample_cursor"], fixed_lr=fixed_lr,
+                                   target_samples=samples, target_step=target_step))
+    return contract
+
+
 def run_training(args, manifest, total_steps, device, train, heldout):
     rank, world = distributed_info()
     short_sampler = ShortAnswerSampler(train, args.short_answer_every, args.seed) if args.short_answer_every else None
@@ -512,7 +572,8 @@ def run_training(args, manifest, total_steps, device, train, heldout):
         parent_step = validate_stage_parent(saved, cfg, manifest)
     else:
         validate_initialization(saved, cfg, manifest,
-                                pretrain_recipe=BLOCK_CAUSAL_RECIPE if args.sft_steps is not None else None)
+                                pretrain_recipe=BLOCK_CAUSAL_RECIPE if args.sft_steps is not None
+                                or getattr(args, "extend_to_epoch", None) else None)
     if file_sha(args.init) != initial_sha:
         raise ValueError("initial checkpoint changed during load")
     random.seed(args.seed)
@@ -532,18 +593,43 @@ def run_training(args, manifest, total_steps, device, train, heldout):
     if args.max_steps is not None and rank == 0:
         print(f"[probe] max_steps={args.max_steps}; no evaluation or checkpoints", flush=True)
     contract = resume_contract(args, cfg, manifest, initial_sha, world, total_steps)
+    extension_source = getattr(args, "extend_to_epoch", None)
+    fixed_lr = None
+    source_state = None
+    if extension_source:
+        error = None
+        try:
+            source_sha = file_sha(extension_source)
+            source_state = torch.load(extension_source, map_location="cpu", weights_only=True, mmap=True)
+            contract = extension_contract(source_state, args, cfg, manifest, initial_sha,
+                                          source_sha, world, len(train))
+            if file_sha(extension_source) != source_sha:
+                raise ValueError("extension source changed during load")
+            if total_steps != contract["total_steps"]:
+                raise ValueError("extension horizon must cover the eligible training blocks")
+            fixed_lr = contract["extension"]["fixed_lr"]
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+        errors = [error] * world
+        if world > 1:
+            dist.all_gather_object(errors, error)
+        if any(errors):
+            raise ValueError("extension source validation failed: " + next(e for e in errors if e))
     step, first_epoch, cursor = 0, 0, 0
     evaluation = None
-    if args.resume:
+    if args.resume or extension_source:
         # Never broadcast a multi-GB model/Adam payload through object collectives.
         # mmap loads locally; only small error statuses are exchanged across ranks.
         saved, error = None, None
         try:
-            resume_sha = file_sha(args.resume)
-            saved = torch.load(args.resume, map_location="cpu", weights_only=True, mmap=True)
-            validate_resume(saved, contract, len(train))
-            if file_sha(args.resume) != resume_sha:
-                raise ValueError("resume checkpoint changed during load")
+            if args.resume:
+                resume_sha = file_sha(args.resume)
+                saved = torch.load(args.resume, map_location="cpu", weights_only=True, mmap=True)
+                validate_resume(saved, contract, len(train))
+                if file_sha(args.resume) != resume_sha:
+                    raise ValueError("resume checkpoint changed during load")
+            else:
+                saved = source_state  # checked against its original, unchanged stage contract above
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
         errors = [error] * world
@@ -557,6 +643,7 @@ def run_training(args, manifest, total_steps, device, train, heldout):
         evaluation = saved["eval_loss"]
         restore_rng(saved["rng_states"][rank], args.device)
         del saved
+    del source_state
     bounded_steps = args.stage_steps or args.sft_steps
     pilot_steps = {bounded_steps} if bounded_steps is not None else set(args.pilot_steps)
     pilot_end = max(pilot_steps, default=None)
@@ -568,6 +655,10 @@ def run_training(args, manifest, total_steps, device, train, heldout):
               f"short_answer_every={args.short_answer_every} short_pool={len(short_sampler.pool) if short_sampler else 0} "
               f"pilot_steps={args.pilot_steps} stage_steps={args.stage_steps} "
               f"sft_steps={args.sft_steps} parent_step={parent_step}", flush=True)
+        if extension_source:
+            print(f"[extend] source={extension_source} source_sha256={contract['extension']['source_sha256']} "
+                  f"step={step} epoch={first_epoch} sample_cursor={cursor} target_step={total_steps} "
+                  f"target_samples={len(train)} fixed_lr={fixed_lr:.8g} eval_every={args.eval_every}", flush=True)
     logger = WandbLogger(args, contract)
     periodic = []  # only paths successfully created by this invocation may be removed
     last_eval_step = None
@@ -575,8 +666,13 @@ def run_training(args, manifest, total_steps, device, train, heldout):
     def evaluate_step(step, epoch):
         nonlocal last_eval_step, evaluation
         if last_eval_step != step:
-            evaluation = evaluate(model, heldout, cfg, args.batch_size)
-            model.train()
+            state = capture_rng(args.device) if extension_source else None
+            try:
+                evaluation = evaluate(model, heldout, cfg, args.batch_size)
+            finally:
+                if state is not None:
+                    restore_rng(state, args.device)
+                model.train()
             last_eval_step = step
             logger.log(dict(eval_loss=evaluation, eval_epoch=epoch + 1,
                             eval_completed=1, global_step=step), step)
@@ -609,6 +705,10 @@ def run_training(args, manifest, total_steps, device, train, heldout):
                                   parent_step=parent_step, cumulative_step=parent_step + step)
             if args.sft_steps is not None:
                 checkpoint["pretrain_recipe"] = BLOCK_CAUSAL_RECIPE
+            if extension_source:
+                checkpoint.update(initialization="sft_full_epoch_continuation",
+                                  pretrain_recipe=BLOCK_CAUSAL_RECIPE,
+                                  extension_source_sha256=contract["extension"]["source_sha256"])
             atomic_new_save(checkpoint, path)
         rank0_call(publish)
         logger.log(dict(checkpoint_saved=1, checkpoint_path=str(path),
@@ -619,10 +719,13 @@ def run_training(args, manifest, total_steps, device, train, heldout):
 
     def on_update(step, epoch, cursor):
         milestone = step in pilot_steps
+        evaluate_due = milestone or (extension_source and args.eval_every and step % args.eval_every == 0)
+        if evaluate_due:
+            evaluate_step(step, epoch)
         if not milestone and step % args.save_every:
             return
         path = f"{args.out}.step{step}"
-        save_checkpoint(path, step, epoch, cursor, evaluate_step(step, epoch) if milestone else None)
+        save_checkpoint(path, step, epoch, cursor, evaluation if last_eval_step == step else None)
         if milestone:
             return  # pilot checkpoints are excluded from rolling retention
         periodic.append(path)
@@ -642,7 +745,7 @@ def run_training(args, manifest, total_steps, device, train, heldout):
                                global_batch_size=args.global_batch_size, epoch=epoch, step=step,
                                total_steps=total_steps, max_steps=args.max_steps, pilot_end=pilot_end,
                                sample_cursor=cursor, on_update=on_update, short_sampler=short_sampler,
-                               on_metrics=logger.log if logger.enabled else None)
+                               on_metrics=logger.log if logger.enabled else None, fixed_lr=fixed_lr)
             cursor = 0
             if step == pilot_end:
                 return  # the milestone has been evaluated and saved with its precise cursor
