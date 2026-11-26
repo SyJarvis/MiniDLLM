@@ -47,7 +47,7 @@ def test_pretrain_cosine_endpoints_and_monotonicity(warmup):
 
 
 @pytest.mark.parametrize("warmup", [0, 200])
-def test_sft_four_argument_schedule_is_unchanged(warmup):
+def test_legacy_four_argument_schedule_is_unchanged(warmup):
     assert sft.lr_at is lr_at
     peak, horizon = 1e-5, 1000
     for step in range(horizon + 5):

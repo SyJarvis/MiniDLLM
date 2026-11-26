@@ -24,7 +24,7 @@ def build_optimizer(model, cfg):
 
 
 def lr_at(step, peak, warmup, decay_steps, min_lr_ratio=0.0):
-    """LR for a zero-based optimizer update; default preserves the SFT schedule."""
+    """LR for a zero-based optimizer update; default preserves the legacy zero floor."""
     if step < warmup:
         return peak * (step + 1) / max(1, warmup)
     if min_lr_ratio > 0 and warmup == 0:

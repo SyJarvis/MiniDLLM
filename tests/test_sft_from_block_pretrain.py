@@ -43,7 +43,7 @@ def test_first_sft_from_block_pretrain_is_bounded_and_resumable(tmp_path, monkey
     assert end["config"]["partial_rotary_factor"] == 0.5
     assert end["config"]["tie_word_embeddings"] is False
     assert end["resume_contract"]["total_steps"] == end["resume_contract"]["sft_steps"] == 3
-    assert end["optimizer_state_dict"]["param_groups"][0]["lr"] == trainer.lr_at(2, .01, 1, 4)
+    assert end["optimizer_state_dict"]["param_groups"][0]["lr"] == trainer.lr_at(2, .01, 1, 3, min_lr_ratio=0.1)
     assert end["eval_loss"] > 0
     trainer.MiniDLLM(cfg).load_state_dict(end["model_state_dict"], strict=True)
     trainer.main(common + ["--out", str(tmp_path / "resumed"), "--resume", str(tmp_path / "sft.pt.step1")])

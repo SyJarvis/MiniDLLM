@@ -165,8 +165,8 @@ def train_epoch(model, optimizer, dataset, cfg, *, batch_size, global_batch_size
             weighted += loss.detach().double() * len(indices) / count
         if world > 1:
             dist.all_reduce(weighted)
-        # Existing cosine uses step+1; retain the original nonzero final LR.
-        lr = lr_at(step, cfg.lr, cfg.warmup_steps, total_steps + 1)
+        # The final update reaches the built-in 10% floor after linear warmup.
+        lr = lr_at(step, cfg.lr, cfg.warmup_steps, total_steps, min_lr_ratio=0.1)
         for group in optimizer.param_groups:
             group["lr"] = lr
         norm = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip, error_if_nonfinite=True)
@@ -439,6 +439,7 @@ def resume_contract(args, cfg, manifest, initial_sha, world, total_steps):
              "weight_decay", "grad_clip", "precision", "device", "seed")
     contract = dict(config=model_config(cfg), cache_fingerprint=manifest["fingerprint"],
                     init_sha256=initial_sha, world_size=world, total_steps=total_steps,
+                    lr_schedule="linear_warmup_cosine", min_lr_ratio=0.1,
                     attention_mode=getattr(args, "attention_mode", "full"),
                     **{name: getattr(args, name) for name in names})
     if getattr(args, "tail_mode", "native") != "native":
@@ -458,6 +459,11 @@ def validate_resume(saved, contract, samples):
         raise ValueError("resume requires a format-2 SFT checkpoint")
     # An absent field retains the behavior used before that option was added.
     saved_contract = saved.get("resume_contract")
+    if (not isinstance(saved_contract, dict)
+            or saved_contract.get("lr_schedule") != contract["lr_schedule"]
+            or saved_contract.get("min_lr_ratio") != contract["min_lr_ratio"]):
+        raise ValueError("resume LR schedule missing or mismatch; use the checkpoint's frozen code "
+                         "for legacy SFT schedules")
     defaults = {"attention_mode": "full", "tail_mode": "native", "short_answer_every": 0}
     if not isinstance(saved_contract, dict) or (defaults | saved_contract) != (defaults | contract):
         raise ValueError("resume configuration/provenance/LR horizon mismatch")

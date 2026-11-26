@@ -77,6 +77,44 @@ def test_sample_weighted_accumulation_tail_matches_large_batch():
         assert torch.allclose(a, b, atol=1e-7, rtol=1e-5)
 
 
+@pytest.mark.parametrize("warmup", [0, 200])
+@pytest.mark.parametrize("step", [0, 99, 199, 200, 5099, 9999, 10000])
+def test_sft_actual_optimizer_lr_endpoints(warmup, step):
+    cfg = tiny_cfg()
+    cfg.lr, cfg.warmup_steps = 1e-5, warmup
+    model = TinyModel(cfg)
+
+    class Samples(list):
+        epoch = 0
+
+    samples = Samples([build_block_sample(torch.tensor([1, 2, 3, 4, 5]), 2, 3, [0], 255)])
+    optimizer = torch.optim.SGD(model.parameters(), lr=cfg.lr)
+    observed = []
+    original_step = optimizer.step
+
+    def update():
+        observed.append(optimizer.param_groups[0]["lr"])
+        original_step()
+
+    with mock.patch.object(optimizer, "step", side_effect=update):
+        trainer.train_epoch(model, optimizer, samples, cfg, batch_size=1, global_batch_size=1,
+                            epoch=0, step=step, total_steps=10000)
+    if step < warmup:
+        expected = cfg.lr * (step + 1) / warmup
+    else:
+        progress = (step + 1 - warmup) / (10000 - warmup) if warmup else step / 9999
+        expected = cfg.lr * (0.1 + 0.45 * (1 + math.cos(math.pi * min(1, progress))))
+    assert observed == pytest.approx([expected], rel=1e-14)
+    if step >= warmup:
+        assert cfg.lr * 0.1 <= observed[0] <= cfg.lr
+    if step >= 9999:
+        assert observed == [cfg.lr * 0.1]
+    if warmup == 200 and step == 0:
+        assert observed == [cfg.lr / 200]
+    if (warmup == 200 and step == 199) or (warmup == 0 and step == 0):
+        assert observed == [cfg.lr]
+
+
 def test_strict_init_provenance(tmp_path):
     _, manifest, *_ = make_cache(tmp_path)
     cfg = tiny_cfg()
@@ -202,13 +240,28 @@ def test_block_causal_pilot_uses_full_schedule_and_resumes(tmp_path):
         assert end["resume_contract"]["attention_mode"] == "block_causal"
         assert end["resume_contract"]["total_steps"] > end["step"]
         assert observed_modes == {True, False}
+        contract = end["resume_contract"]
+        assert contract["lr_schedule"] == "linear_warmup_cosine"
+        assert contract["min_lr_ratio"] == 0.1
+        for field in ("lr_schedule", "min_lr_ratio"):
+            legacy = dict(contract)
+            del legacy[field]
+            for invalid in (legacy, contract | {field: "different"}):
+                with pytest.raises(ValueError, match="resume LR schedule missing or mismatch"):
+                    trainer.validate_resume(end | {"resume_contract": invalid}, contract,
+                                            manifest["stats"]["train_blocks"])
+        with pytest.raises(ValueError, match="LR horizon mismatch"):
+            trainer.validate_resume(end, contract | {"total_steps": contract["total_steps"] + 1},
+                                    manifest["stats"]["train_blocks"])
         trainer.main(common + ["--out", str(tmp_path / "continued"), "--resume", str(tmp_path / "pilot.step4")])
         trainer.main(common + ["--out", str(tmp_path / "continuous")])
     continued, continuous = (torch.load(tmp_path / name, weights_only=True)
                              for name in ("continued", "continuous"))
-    assert continued["eval_loss"] == continuous["eval_loss"]
-    for name, param in continuous["model_state_dict"].items():
-        assert torch.equal(param, continued["model_state_dict"][name])
+    from sft_resume_worker import assert_same
+    for key in ("eval_loss", "model_state_dict", "optimizer_state_dict", "rng_states",
+                "step", "epoch", "sample_cursor", "resume_contract"):
+        assert_same(continuous[key], continued[key])
+    assert continuous["optimizer_state_dict"]["param_groups"][0]["lr"] == .01 * 0.1
 
 
 def test_matched_tail_cli_uses_identical_rows_and_reference_schedule(tmp_path):
@@ -496,7 +549,7 @@ def test_longer_context_sft_stage_weights_schedule_and_resume(tmp_path):
         assert last["initialization"] == "sft_weights_only_fresh_optimizer" and last["init_sha256"] == start_hash
         assert last["manifest"] == target and last["eval_loss"] > 0
         assert last["resume_contract"]["stage_steps"] == last["resume_contract"]["total_steps"] == 3
-        assert last["optimizer_state_dict"]["param_groups"][0]["lr"] == trainer.lr_at(2, .01, 1, 4)
+        assert last["optimizer_state_dict"]["param_groups"][0]["lr"] == trainer.lr_at(2, .01, 1, 3, min_lr_ratio=0.1)
         trainer.main(stage + ["--resume", str(tmp_path / "main.step1"), "--out", str(tmp_path / "restored")])
         restored = torch.load(tmp_path / "restored.step3", weights_only=True)
         for key in ("model_state_dict", "optimizer_state_dict", "rng_states", "sample_cursor", "eval_loss", "cumulative_step"):

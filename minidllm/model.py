@@ -653,6 +653,7 @@ class MiniDLLM(nn.Module):
         editing_threshold: Optional[float] = 0.3,
         repetition_penalty: float = 1.0,
         device: Optional[torch.device] = None,
+        eos_token_id: Optional[int] = None,
     ) -> torch.Tensor:
         """基于分块半自回归掩码扩散 (Block-wise Semi-Autoregressive Masked Diffusion, 如 LLaDA) 的文本生成.
 
@@ -687,8 +688,9 @@ class MiniDLLM(nn.Module):
             editing_threshold: 置信度重掩码阈值 (默认 0.3；若设置且 > 0，当前块内已揭开但置信度低于此值的 token 将重新被掩盖重写)
             repetition_penalty: 重复惩罚系数 (默认 1.0 表示不惩罚；若 > 1.0 则降低历史 token 的采样概率)
             device: 运算设备 (若为 None 则默认跟随 prompt_ids.device)
+            eos_token_id: 在当前块定稿后遇到此 token 即结束，默认生成固定长度。
         返回:
-            seq: (P + gen_len,) 包含完整 Prompt 与生成的全部 token 的一维张量
+            seq: 完整 Prompt 加最多 gen_len 个生成 token，提前结束时包含首个生成的 EOS。
         """
         device = device or prompt_ids.device
         curr_seq = prompt_ids.to(device=device).clone()
@@ -788,6 +790,10 @@ class MiniDLLM(nn.Module):
                 rem_indices = remaining_unknown.nonzero(as_tuple=True)[0]
                 curr_seq[curr_block_start + rem_indices] = pred[rem_indices]
 
+            if eos_token_id is not None:
+                eos_offsets = (curr_seq[curr_block_start:] == eos_token_id).nonzero(as_tuple=True)[0]
+                if eos_offsets.numel():
+                    return curr_seq[:curr_block_start + int(eos_offsets[0]) + 1]
             total_generated += curr_block_len
 
         return curr_seq

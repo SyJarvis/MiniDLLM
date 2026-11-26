@@ -56,7 +56,7 @@ def reference_epoch(model, optimizer, data, cfg, global_batch, total_steps):
             loss = block_loss(model, collate_blocks([data[i] for i in indices], 31), cfg.device)
         loss.backward()
         for group in optimizer.param_groups:
-            group["lr"] = lr_at(step, cfg.lr, cfg.warmup_steps, total_steps + 1)
+            group["lr"] = lr_at(step, cfg.lr, cfg.warmup_steps, total_steps, min_lr_ratio=0.1)
         torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
         optimizer.step()
 

@@ -483,6 +483,29 @@ class TestMiniDLLM(unittest.TestCase):
     # --------------------------------------------------------------------------
     # g) Block-wise semi-autoregressive masked diffusion generation
     # --------------------------------------------------------------------------
+    def test_blockwise_eos_waits_for_the_completed_block(self):
+        prompt = torch.tensor([2, 3])
+        eos = 2
+        options = dict(gen_len=8, block_size=4, steps_per_block=4, editing_threshold=None)
+
+        def forward(ids, t, block_ids):
+            logits = torch.zeros(1, ids.size(1), self.cfg.vocab_size)
+            # The EOS at offset 3 is filled first; the earlier tokens still need denoising.
+            logits[0, torch.arange(ids.size(1) - 4, ids.size(1)), [5, eos, 7, eos]] = torch.tensor(
+                [3., 5., 4., 6.]
+            )
+            return logits
+
+        with patch.object(self.model, "forward", side_effect=forward) as run:
+            full = self.model.generate_blockwise(prompt, **options)
+            self.assertEqual(full.tolist(), [2, 3, 5, eos, 7, eos, 5, eos, 7, eos])
+            run.reset_mock()
+            stopped = self.model.generate_blockwise(prompt, eos_token_id=eos, **options)
+            self.assertEqual(stopped.tolist(), full[:4].tolist())
+            self.assertEqual(run.call_count, 4)
+            no_match = self.model.generate_blockwise(prompt, eos_token_id=3, **options)
+            self.assertTrue(torch.equal(no_match, full))
+
     def test_generate_blockwise(self):
         prompt = torch.tensor([1, 2, 3], dtype=torch.long)
         gen_len = 20
