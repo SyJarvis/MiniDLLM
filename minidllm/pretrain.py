@@ -235,7 +235,8 @@ def main(argv=None):
     parser.add_argument("--batch_size", type=int, default=2, help="per-rank microbatch")
     parser.add_argument("--global_batch_size", type=int, default=64)
     parser.add_argument("--block_size", type=int, default=16)
-    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--lr", type=float, default=5e-4)
+    parser.add_argument("--grad_clip", type=float, default=1.0)
     parser.add_argument("--warmup_steps", type=int, default=200)
     parser.add_argument("--decay_steps", type=int, default=None, help="override two-epoch horizon; requires --decay_reason")
     parser.add_argument("--decay_reason", default=None, help="record justification for overriding the computed horizon")
@@ -295,6 +296,7 @@ def main(argv=None):
     if (args.batch_size < 1 or args.global_batch_size < world * args.batch_size or
             args.global_batch_size % (world * args.batch_size) or args.block_size < 1 or
             not math.isfinite(args.lr) or args.lr <= 0 or args.warmup_steps < 0 or
+            not math.isfinite(args.grad_clip) or args.grad_clip <= 0 or
             (args.decay_steps is not None and args.decay_steps < 1) or args.log_every < 1 or
             args.probe_steps < 1 or args.probe_warmup < 0 or
             args.save_every < 1 or args.keep_last < 1 or
@@ -364,6 +366,7 @@ def main(argv=None):
             if cfg.mask_token_id == manifest["eos_id"]:
                 raise ValueError("cache EOS equals diffusion mask ID")
         cfg.batch_size, cfg.lr, cfg.warmup_steps, cfg.seed = args.batch_size, args.lr, args.warmup_steps, args.seed
+        cfg.grad_clip = args.grad_clip
         torch.manual_seed(args.seed + rank)
         random.seed(args.seed + rank)
         train = CachedBlocks(args.cache, "train", args.block_size, cfg.mask_token_id, args.seed, args.recipe)
@@ -385,6 +388,7 @@ def main(argv=None):
                 cfg.mask_token_id >= cfg.vocab_size):
             raise ValueError("cache tokenization incompatible with model config")
         schedule = dict(lr=args.lr, warmup_steps=args.warmup_steps, **horizon,
+                        lr_schedule="linear_warmup_cosine", min_lr_ratio=0.1,
                         batch_size=args.batch_size, global_batch_size=args.global_batch_size,
                         block_size=args.block_size, world_size=world, seed=args.seed,
                         objective=args.objective, weight_decay=cfg.weight_decay, grad_clip=cfg.grad_clip)
@@ -539,7 +543,7 @@ def main(argv=None):
                 (loss * (len(indices) * world / group)).backward()
             if not final:
                 continue
-            lr = lr_at(step, args.lr, args.warmup_steps, horizon["decay_steps"])
+            lr = lr_at(step, args.lr, args.warmup_steps, horizon["decay_steps"], min_lr_ratio=0.1)
             for param_group in optimizer.param_groups:
                 param_group["lr"] = lr
             norm = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip, error_if_nonfinite=True)
@@ -549,7 +553,7 @@ def main(argv=None):
             updates += 1
             rows += group
             if rank == 0 and (updates % args.log_every == 0 or args.mode == "probe" and updates == warmup + measured):
-                print(f"[step] epoch={epoch + 1} step={step} loss={last_loss.item():.5f} grad_norm={norm.item():.4f} rows={rows}", flush=True)
+                print(f"[step] epoch={epoch + 1} step={step} loss={last_loss.item():.5f} lr={lr:.8g} grad_norm={norm.item():.4f} rows={rows}", flush=True)
             if args.mode == "train":
                 stopping = args.stop_after_steps == step and rows < len(train)
                 if step % args.save_every == 0 or stopping:

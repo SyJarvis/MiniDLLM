@@ -16,6 +16,10 @@ def accepted_run(tmp_path_factory):
 
 def test_stochastic_model_resume_matches_uninterrupted_training(accepted_run):
     assert (accepted_run / "result.json").is_file()
+    saved = torch.load(accepted_run / "stopped.step2", weights_only=False)
+    assert saved["schedule"]["lr_schedule"] == "linear_warmup_cosine"
+    assert saved["schedule"]["min_lr_ratio"] == 0.1
+    assert saved["schedule"]["grad_clip"] == 1.0
 
 
 @pytest.mark.parametrize("objective", [trainer.visible_recovery.OBJECTIVE, trainer.repetition.OBJECTIVE])
@@ -25,7 +29,7 @@ def test_auxiliary_counts_and_weights_survive_resume(tmp_path, objective):
 
 @pytest.mark.parametrize("change", [
     "format", "kind", "cursor", "step", "architecture", "world", "tokenizer", "rng", "rng_contents",
-    "counts", "optimizer", "optimizer_empty", "optimizer_partial", "optimizer_moment", "optimizer_step", "weights",
+    "legacy_schedule", "lr_floor", "counts", "optimizer", "optimizer_empty", "optimizer_partial", "optimizer_moment", "optimizer_step", "weights",
 ])
 def test_rejects_invalid_or_incompatible_step_checkpoint(accepted_run, change):
     saved = torch.load(accepted_run / "stopped.step2", map_location="cpu", weights_only=False)
@@ -42,6 +46,11 @@ def test_rejects_invalid_or_incompatible_step_checkpoint(accepted_run, change):
         cfg["partial_rotary_factor"] = 1.0
     elif change == "world":
         schedule["world_size"] = 2
+    elif change == "legacy_schedule":
+        saved["schedule"].pop("lr_schedule")
+        saved["schedule"].pop("min_lr_ratio")
+    elif change == "lr_floor":
+        saved["schedule"]["min_lr_ratio"] = 0.0
     elif change == "tokenizer":
         manifest["tokenizer_sha256"] = "different"
     elif change == "rng":
