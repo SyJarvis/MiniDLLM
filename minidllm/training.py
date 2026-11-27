@@ -23,11 +23,18 @@ def build_optimizer(model, cfg):
     return torch.optim.AdamW(groups, lr=cfg.lr, betas=(0.9, 0.95))
 
 
-def lr_at(step, peak, warmup, decay_steps):
+def lr_at(step, peak, warmup, decay_steps, min_lr_ratio=0.0):
+    """LR for a zero-based optimizer update; default preserves the legacy zero floor."""
     if step < warmup:
         return peak * (step + 1) / max(1, warmup)
-    progress = min(1.0, (step + 1 - warmup) / max(1, decay_steps - warmup))
-    return peak * 0.5 * (1 + math.cos(math.pi * progress))
+    if min_lr_ratio > 0 and warmup == 0:
+        # With no warmup, include both peak and floor in the update horizon.
+        progress = min(1.0, step / max(1, decay_steps - 1))
+    else:
+        progress = min(1.0, (step + 1 - warmup) / max(1, decay_steps - warmup))
+    if min_lr_ratio == 0.0:
+        return peak * 0.5 * (1 + math.cos(math.pi * progress))
+    return peak * (min_lr_ratio + (1 - min_lr_ratio) * 0.5 * (1 + math.cos(math.pi * progress)))
 
 
 def configure_cuda_backends():

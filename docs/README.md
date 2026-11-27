@@ -2,19 +2,20 @@
 
 ## 当前主线
 
-- [1024 上下文训练指南](guides/training.md) · 从随机初始化预训练到 10,000 步 SFT，再到固定题集验收。
-- [800M 路线图](roadmap.md) · 已有结果、选择块注意力与末块补齐的依据，以及从头预训练的配置。
+本页只维护最新配方和这一轮 PT → SFT → 完整 epoch 续训。状态均为 **2026-11-26 的固定历史记录（UTC+8）**，不是实时监控。
 
-## 实验记录
+| 阶段 | 已记录状态 | 主线记录 |
+| --- | --- | --- |
+| LR 5e-4 预训练 | 12:17:22 完成 119,093 步；固定 256 篇 / 512 mask 窗口 loss 3.883435431867838 | [预训练完成记录](experiments/records/pretrain-lr5e-4-20261125.md) |
+| 10% floor SFT | 14:34:02 完成 10,000 步；全量 1,244,012 个 eligible 验证块 loss 3.907358292467114 | [SFT 完成记录](experiments/records/sft-lr-floor-20261126.md) |
+| SFT 完整 epoch 续训 | 截至 16:57:14，累计 step 10,369 / 963,330；固定 LR 1e-6，当时运行中，未记录本阶段全量验证结果 | [续训合同与启动快照](experiments/records/sft-full-epoch-20261126.md) |
 
-| 阶段 | 报告与记录 |
-| --- | --- |
-| v3 800M 预训练 | [预训练方案与评测口径](experiments/v3-800m/v3-800m-plan-20261117.md) · [首轮权重的固定生成与人工判读](experiments/v3-800m/v3-800m-epoch1-generation-20261118.md) |
-| v3 800M 早期 SFT | [首版 SFT 方案与数据](experiments/v3-800m/sft.md) · [全双向与块因果推理的六题对照](experiments/v3-800m/v3-800m-sft-epoch1-block-attention-20261119.md) |
-| v3 规模实验 | [四组结果汇总](experiments/scaling/v3-scale-comparison-report-20261117.md) · [仅扩数据](experiments/scaling/scale-data-only-20261113.md) · [仅扩模型](experiments/scaling/scale-model-only-20261113.md) · [同时扩数据与模型](experiments/scaling/scale-data-model-20261113.md) · [早期预训练复盘](experiments/scaling/v3-pretrain-postmortem.md) |
-| v1 与 v2 | [早期训练日志](experiments/v1-v2/TRAINING_LOG.md) · [填充位问题记录](experiments/v1-v2/PRETRAIN_PADDING_ISSUE.md) · [v1/v2 对比报告](experiments/v1-v2/v1_v2_comparison_report.md) · [报告 PDF](experiments/v1-v2/MiniDLLM_v1_v2_对比实验报告.pdf) |
+- [训练指南](guides/training.md)：当前 804,652,544 参数模型的数据准备、训练、恢复和完整 epoch 延伸配方。
+- [路线图](roadmap.md)：本轮状态、当前配置及后续边界。
+- [项目 README](../README.md)：环境、快速开始、模型结构和使用说明。
 
-## 参考资料
+## 维护与归档边界
 
-- [LLaDA2.1、Mercury-3 与早期 MiniDLLM 的架构对比](references/MODEL_COMPARISON.md)
-- `private/` 存放私有研究笔记。
+当前维护的 Markdown 仅为项目 README、本索引、训练指南、路线图和表中的三份主线记录。主线记录仅附少量核心 JSON 快照，用于核对来源、合同和已记录状态；不承诺交付完整日志或精确重建历史环境。
+
+其余实验资料和研究笔记均作为**未维护的历史归档**原地保留，不纳入当前导航、不作为当前配方或当前状态的依据。本次整理不移动或删除历史文件，也不建立旧文件的归档索引。历史资产中的路径、命令与结论不自动适用于当前代码。

@@ -49,7 +49,7 @@ def worker():
                       "--epoch", os.environ["EPOCH"], "--backend", "gloo", "--eval_rows", "256",
                       "--batch_size", os.environ.get("TEST_BATCH_SIZE", "2"),
                       "--global_batch_size", "8", "--warmup_steps", "0",
-                      "--lr", "0.01", "--log_every", "1",
+                      "--lr", "0.01", "--log_every", "1", "--save_every", "1", "--keep_last", "2",
                       "--expected_data_sha256", "test", "--expected_tokenizer_sha256", "test-tokenizer"] +
                      (["--resume", os.environ["RESUME"]] if os.environ.get("RESUME") else []))
 
@@ -211,8 +211,8 @@ class TestPretrain(unittest.TestCase):
     def test_config_parameter_count_meta(self):
         with torch.device("meta"):
             model = trainer.MiniDLLM(trainer.config_800m())
-        self.assertEqual(sum(p.numel() for p in model.parameters()), 796453120)
-        self.assertIs(model.token_emb.weight, model.lm_head.weight)
+        self.assertEqual(sum(p.numel() for p in model.parameters()), 804652544)
+        self.assertIsNot(model.token_emb.weight, model.lm_head.weight)
 
     def test_split_exact_dedup_fixed_holdout_and_cache_collision(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -396,6 +396,7 @@ class TestPretrain(unittest.TestCase):
             first_checkpoint = torch.load(out + ".epoch1", map_location="cpu", weights_only=False)
             self.assertEqual(first_checkpoint["step"], 2)
             self.assertEqual(first_checkpoint["schedule"]["updates_per_epoch"], 2)
+            self.assertTrue(os.path.isfile(out + ".step2"))
             second = run(2, out + ".epoch1")
             self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
             ckpt = torch.load(out, map_location="cpu", weights_only=False)
@@ -403,6 +404,9 @@ class TestPretrain(unittest.TestCase):
             self.assertEqual(ckpt["schedule"], first_checkpoint["schedule"])
             self.assertEqual(len(ckpt["rng_states"]), 2)
             self.assertIn("optimizer_state_dict", ckpt)
+            self.assertTrue(os.path.isfile(out + ".epoch1"))
+            self.assertEqual({p.name for p in Path(folder).glob("model.pt.step*")},
+                             {"model.pt.step3", "model.pt.step4"})
             again = run(2, out + ".epoch1")
             self.assertNotEqual(again.returncode, 0)
             self.assertIn("checkpoint already exists", again.stderr)
