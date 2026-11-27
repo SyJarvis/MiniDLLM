@@ -146,7 +146,7 @@ python eval_llm.py --device cpu --threads 12 \
 
 ### SFT 数据
 
-项目记录的来源为 `gongjy/minimind_dataset/sft_t2t.jsonl`，参见 [数据集页面](https://huggingface.co/datasets/gongjy/minimind_dataset) 和 [SFT 数据方案](docs/experiments/v3-800m/sft.md)。代码读取的顶层键是 **`conversations`，不是 `messages`**：
+项目记录的来源为 `gongjy/minimind_dataset/sft_t2t.jsonl`，参见 [数据集页面](https://huggingface.co/datasets/gongjy/minimind_dataset)。代码读取的顶层键是 **`conversations`，不是 `messages`**：
 
 ```json
 {"conversations":[{"role":"user","content":"什么是掩码语言模型？"},{"role":"assistant","content":"它通过上下文还原被遮盖的文本。"}]}
@@ -231,7 +231,7 @@ t（当前块掩码比例）→ 时间 MLP → 每层 Attention / FFN 的 scale�
 
 **可选：延续到完整一轮。** `--extend_to_epoch SOURCE_SFT` 与首次阶段训练不同：保留已完成阶段的 AdamW、RNG 和 cursor，以阶段终点学习率继续，不重新 warmup。基于既有 `fixed_visible` 视图的 123,306,213 个有效训练块，global batch 128 的全轮累计目标为 `ceil(123306213 / 128) = 963330` 步；示例从 step 10000 接续，固定 LR 为 `1e-6`。这些规模仅对应该缓存视图。
 
-使用时保留原预训练 `--init`，将原 SFT 命令中的 `--sft_steps 10000` 替换为 `--extend_to_epoch "$RUN_DIR/out/sft.pt.step10000"`，并指定新的 `--out`。保留原 batch、seed、LR/warmup 等来源契约参数，它们用于校验，不会触发新的 warmup。该模式及中途 `--resume` 均严格核对数据、配置和完整状态；不要把它当作任意权重的续训开关。更多命令与恢复约束见[训练指南](docs/guides/training.md)，历史研究资料见[文档索引](docs/README.md)。
+使用时保留原预训练 `--init`，将原 SFT 命令中的 `--sft_steps 10000` 替换为 `--extend_to_epoch "$RUN_DIR/out/sft.pt.step10000"`，并指定新的 `--out`。保留原 batch、seed、LR/warmup 等来源契约参数，它们用于校验，不会触发新的 warmup。该模式及中途 `--resume` 均严格核对数据、配置和完整状态；不要把它当作任意权重的续训开关。更多命令与恢复约束见[训练指南](docs/guides/training.md)，当前主线状态见[文档索引](docs/README.md)。
 
 ## 开源协议
 

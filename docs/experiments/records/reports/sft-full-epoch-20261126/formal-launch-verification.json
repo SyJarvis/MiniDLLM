@@ -1,0 +1,36 @@
+{
+  "passed": true,
+  "state": "running",
+  "snapshot_cst": "2026-11-26T16:57:14.652032+08:00",
+  "source_step": 10000,
+  "last_optimizer_step": 10369,
+  "new_updates": 369,
+  "total_steps": 963330,
+  "eligible_train_blocks": 123306213,
+  "first_new_save_step": 15000,
+  "save_every": 5000,
+  "keep_last": 3,
+  "eval_every": 50000,
+  "fixed_lr": 1e-06,
+  "world_size": 8,
+  "errors": [],
+  "exit_files": {
+    "train.exit": null,
+    "train-process.exit": null,
+    "host-train.exit": null
+  },
+  "two_effective_snapshots": [
+    {
+      "cst": "2026-11-26T16:55:45.384805+08:00",
+      "step": 10170
+    },
+    {
+      "cst": "2026-11-26T16:57:14.652032+08:00",
+      "step": 10369
+    }
+  ],
+  "frozen_files_verified": 109,
+  "snapshot_manifest_sha256": "c6d1f07ce3fa00da48d79ec790a1b00c3f372abbd2b3815429fd5e35d0006bd2",
+  "source_sha256": "26c870d10a45d6254fadc7bdf00af046481672efa8c435cf4c758f4de29e8739",
+  "scope": "Launch and continuing optimizer updates verified; no new full validation or generation-quality conclusion."
+}
