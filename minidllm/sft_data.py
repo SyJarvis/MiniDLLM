@@ -21,6 +21,7 @@ from .pretrain_data import epoch_indices, file_sha, tokenizer_sha
 VERSION = "sft-dialogue-blocks-v2"
 SAMPLING = "all_answer_blocks;full_partial_50pct;sample_mean"
 TAIL_MODES = ("native", "cropped_matched", "fixed_visible")
+MASK_SAMPLING_MODES = ("full_partial_50pct", "uniform_count")
 # Reject common role delimiters even when a tokenizer does not register them.
 DELIMITER = re.compile(r"<\|[^\r\n]*?\|>|\[/?INST\]|<<\s*/?SYS\s*>>|</?s>", re.IGNORECASE)
 INLINE_THINK = re.compile(r"<\s*/?\s*think\b", re.IGNORECASE)
@@ -269,16 +270,21 @@ def prepare(raw_path, cache, tokenizer, tokenizer_path, *, max_seq_len, block_si
 
 class SFTBlocks(Dataset):
     """Disk-backed all-block index; local seeded masks, eval always epoch zero."""
-    def __init__(self, cache, split, manifest=None, *, block_causal=False, tail_mode="native"):
+    def __init__(self, cache, split, manifest=None, *, block_causal=False, tail_mode="native",
+                 mask_sampling="full_partial_50pct"):
         if split not in ("train", "eval"):
             raise ValueError("unknown split")
         if tail_mode not in TAIL_MODES:
             raise ValueError("unknown tail mode")
+        if mask_sampling not in MASK_SAMPLING_MODES:
+            raise ValueError("unknown mask sampling")
         self.manifest = manifest if manifest is not None else check_cache(cache)
         self.settings = self.manifest["settings"]
         self.split, self.epoch = split, 0
         self.block_causal = block_causal
         self.tail_mode = tail_mode
+        # Keep validation masks identical across training sampling experiments.
+        self.mask_sampling = mask_sampling if split == "train" else "full_partial_50pct"
         self.count = self.manifest["stats"][f"{split}_blocks"]
         self.index = np.memmap(Path(cache) / f"{split}.index", dtype=DTYPE, mode="r") if self.count else []
         self._skip_at = None
@@ -310,8 +316,11 @@ class SFTBlocks(Dataset):
         ids = torch.tensor(np.array(self.tokens[offset:offset + prefix + size], dtype=np.int64))
         epoch = 0 if self.split == "eval" else self.epoch
         rng = random.Random(f"{self.settings['seed']}:{epoch}:{index}")
-        full = rng.random() < 0.5 or size == 1
-        positions = range(size) if full else rng.sample(range(size), rng.randint(1, size - 1))
+        if self.mask_sampling == "uniform_count":
+            positions = rng.sample(range(size), rng.randint(1, size))
+        else:
+            full = rng.random() < 0.5 or size == 1
+            positions = range(size) if full else rng.sample(range(size), rng.randint(1, size - 1))
         # Generic helper requires four tokens, even if the first short block is earlier.
         if len(ids) < 4:
             raise ValueError("template prefix too short for block helper")

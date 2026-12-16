@@ -21,7 +21,8 @@ from .config import config_800m
 from .model import MiniDLLM
 from .pretrain_data import (BLOCK_CAUSAL_CONTEXT, BLOCK_CAUSAL_RECIPE, BLOCK_CAUSAL_SIZE,
                             epoch_indices, file_sha)
-from .sft_data import SFTBlocks, ShortAnswerSampler, TAIL_MODES, check_cache, fingerprint, prepare
+from .sft_data import (MASK_SAMPLING_MODES, SFTBlocks, ShortAnswerSampler, TAIL_MODES,
+                       check_cache, fingerprint, prepare)
 from .training import atomic_new_save, build_optimizer, configure_cuda_backends, lr_at
 
 
@@ -39,12 +40,12 @@ def model_config(cfg):
 
 
 def validate_initialization(saved, cfg, manifest, *, pretrain_recipe=None):
-    """Accept epoch1 pretraining weights only, never SFT/resume optimizer state."""
+    """Accept block pretraining weights only, never SFT/resume optimizer state."""
     settings = manifest["settings"]
     provenance = saved.get("manifest", {})
     if (saved.get("model_version") != "v3-blockwise-800m" or saved.get("format_version") != 1
-            or saved.get("epoch") != 1 or saved.get("config") != model_config(cfg)):
-        raise ValueError("initial checkpoint must be epoch1 pretrain with exact architecture/config")
+            or saved.get("config") != model_config(cfg)):
+        raise ValueError("initial checkpoint must be pretrain with exact architecture/config")
     if (not provenance.get("tokenizer_sha256") or
             provenance["tokenizer_sha256"] != manifest["tokenizer_sha256"] or
             provenance.get("vocab_size") != cfg.vocab_size or
@@ -232,6 +233,8 @@ def main(argv=None):
                              "share rows with room for a full answer block in train and validation")
     parser.add_argument("--short_answer_every", type=int, default=0, metavar="N",
                         help="replace one slot per N training positions with a 1-8 token answer; 0 disables")
+    parser.add_argument("--mask_sampling", choices=MASK_SAMPLING_MODES, default="full_partial_50pct",
+                        help="training mask count distribution; fixed validation always uses full_partial_50pct")
     parser.add_argument("--pilot_steps", type=int, nargs="+", default=[], metavar="STEP",
                         help="validate and retain checkpoints at these global steps, then stop "
                              "after the last; learning rate follows the full --epochs horizon")
@@ -240,7 +243,7 @@ def main(argv=None):
                         help="start a longer-context stage from --init SFT weights with a fresh N-update "
                              "schedule, and evaluate/save .stepN at completion")
     horizons.add_argument("--sft_steps", type=int, metavar="N",
-                          help="start first SFT from block_causal_1024 pretrain epoch1, with a fresh "
+                          help="start first SFT from block_causal_1024 pretrain weights, with a fresh "
                                "N-update schedule, and evaluate/save .stepN at completion")
     horizons.add_argument("--extend_to_epoch", metavar="SOURCE_SFT",
                           help="continue a completed bounded SFT checkpoint through its first eligible "
@@ -292,6 +295,8 @@ def main(argv=None):
         parser.error("short_answer_every requires train with block_causal attention and fixed_visible tail")
     if args.mode != "train" and (args.pilot_steps or args.attention_mode != "full" or args.tail_mode != "native"):
         parser.error("pilot_steps, attention_mode and tail_mode apply to train")
+    if args.mode != "train" and args.mask_sampling != "full_partial_50pct":
+        parser.error("mask_sampling applies to train")
     if args.pilot_steps and (args.max_steps is not None or args.pilot_steps[0] < 1
                              or args.pilot_steps != sorted(set(args.pilot_steps))):
         parser.error("pilot_steps requires increasing positive steps and excludes max_steps")
@@ -332,9 +337,9 @@ def main(argv=None):
             or not math.isfinite(args.weight_decay) or args.weight_decay < 0
             or not math.isfinite(args.grad_clip) or args.grad_clip <= 0):
         parser.error("invalid explicit training hyperparameters")
-    if args.max_seq_len is not None and (bounded_steps is None and not args.extend_to_epoch
-                                         or args.max_seq_len != manifest["settings"]["max_seq_len"]):
-        parser.error("train max_seq_len requires stage_steps/sft_steps/extend_to_epoch and must match the cache")
+    if args.max_seq_len is not None and (args.max_seq_len != manifest["settings"]["max_seq_len"]
+                                         or not 4 <= args.max_seq_len <= MAX_SFT_CONTEXT):
+        parser.error("train max_seq_len must match the cache and supported SFT context")
     if (args.sft_steps is not None or args.extend_to_epoch) and (args.max_seq_len != BLOCK_CAUSAL_CONTEXT or
                                        manifest["settings"]["block_size"] != BLOCK_CAUSAL_SIZE):
         parser.error("sft_steps requires a 1024-context cache with 16-token answer blocks")
@@ -345,11 +350,14 @@ def main(argv=None):
     if args.extend_to_epoch:
         protect_outputs(args.extend_to_epoch, args.out, args.epochs, args.cache, args.extend_to_epoch)
     train, heldout = (SFTBlocks(args.cache, split, manifest, block_causal=args.attention_mode == "block_causal",
-                                tail_mode=args.tail_mode) for split in ("train", "eval"))
+                                tail_mode=args.tail_mode, mask_sampling=args.mask_sampling)
+                       for split in ("train", "eval"))
     if not len(train) or not len(heldout):
         parser.error("training requires eligible blocks in both train and fixed evaluation splits")
-    # Keep the reference full-cache LR horizon when filtering the matched experiment.
-    total_steps = args.epochs * math.ceil(manifest["stats"]["train_blocks"] / args.global_batch_size)
+    # Preserve legacy horizons; new uniform-count runs finish the eligible view.
+    horizon_samples = (len(train) if args.mask_sampling == "uniform_count"
+                       else manifest["stats"]["train_blocks"])
+    total_steps = args.epochs * math.ceil(horizon_samples / args.global_batch_size)
     if bounded_steps is not None:
         total_steps = bounded_steps
     elif args.extend_to_epoch:
@@ -460,6 +468,8 @@ def resume_contract(args, cfg, manifest, initial_sha, world, total_steps):
                     init_sha256=initial_sha, world_size=world, total_steps=total_steps,
                     lr_schedule="linear_warmup_cosine", min_lr_ratio=0.1,
                     attention_mode=getattr(args, "attention_mode", "full"),
+                    mask_sampling=getattr(args, "mask_sampling", "full_partial_50pct"),
+                    eval_mask_sampling="full_partial_50pct",
                     **{name: getattr(args, name) for name in names})
     if getattr(args, "tail_mode", "native") != "native":
         contract["tail_mode"] = args.tail_mode
@@ -483,7 +493,8 @@ def validate_resume(saved, contract, samples):
             or saved_contract.get("min_lr_ratio") != contract["min_lr_ratio"]):
         raise ValueError("resume LR schedule missing or mismatch; use the checkpoint's frozen code "
                          "for legacy SFT schedules")
-    defaults = {"attention_mode": "full", "tail_mode": "native", "short_answer_every": 0}
+    defaults = {"attention_mode": "full", "tail_mode": "native", "short_answer_every": 0,
+                "mask_sampling": "full_partial_50pct", "eval_mask_sampling": "full_partial_50pct"}
     if not isinstance(saved_contract, dict) or (defaults | saved_contract) != (defaults | contract):
         raise ValueError("resume configuration/provenance/LR horizon mismatch")
     epoch, cursor, step = (saved.get(key) for key in ("epoch", "sample_cursor", "step"))
@@ -652,6 +663,7 @@ def run_training(args, manifest, total_steps, device, train, heldout):
     if rank == 0:
         print(f"[sft] attention_mode={args.attention_mode} tail_mode={args.tail_mode} full_horizon={total_steps} "
               f"train_blocks={len(train)} eval_blocks={len(heldout)} "
+              f"mask_sampling={train.mask_sampling} eval_mask_sampling={heldout.mask_sampling} "
               f"short_answer_every={args.short_answer_every} short_pool={len(short_sampler.pool) if short_sampler else 0} "
               f"pilot_steps={args.pilot_steps} stage_steps={args.stage_steps} "
               f"sft_steps={args.sft_steps} parent_step={parent_step}", flush=True)
@@ -698,8 +710,8 @@ def run_training(args, manifest, total_steps, device, train, heldout):
                               optimizer_state_dict=optimizer.state_dict(), epoch=epoch, step=step,
                               sample_cursor=sample_cursor, rng_states=states, resume_contract=contract,
                               eval_loss=evaluation, cache_fingerprint=manifest["fingerprint"],
-                              manifest=manifest, sft_settings=vars(args), init_sha256=initial_sha,
-                              initialization="epoch1_weights_only_fresh_optimizer")
+                              manifest=manifest, sft_settings=dict(vars(args), eval_mask_sampling=heldout.mask_sampling),
+                              init_sha256=initial_sha, initialization="weights_only_fresh_optimizer")
             if parent_step is not None:
                 checkpoint.update(initialization="sft_weights_only_fresh_optimizer",
                                   parent_step=parent_step, cumulative_step=parent_step + step)

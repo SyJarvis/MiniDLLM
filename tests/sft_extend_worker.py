@@ -28,7 +28,7 @@ from minidllm.model import MiniDLLM
 from minidllm.sft_data import SFTBlocks, check_cache, prepare
 from sft_ddp_checkpoint_worker import FakeTokenizer, wait_for
 from sft_resume_worker import assert_same
-from pretrain_resume_worker import compare_optimizer_state
+from resume_helpers import compare_optimizer_state
 
 
 def tiny_cfg(device="cpu"):

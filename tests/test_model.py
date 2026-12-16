@@ -351,6 +351,81 @@ class TestMiniDLLM(unittest.TestCase):
     # --------------------------------------------------------------------------
     # d) Generation functionality
     # --------------------------------------------------------------------------
+    def test_generation_never_commits_mask_even_at_low_temperature(self):
+        prompt = torch.tensor([1])
+        logits = torch.zeros(1, 3, self.cfg.vocab_size, dtype=torch.float16)
+        logits[..., self.cfg.mask_token_id] = 32000
+        logits[..., 5] = 16000
+        for generate, options in (
+            (self.model.generate, dict(steps=2)),
+            (self.model.generate_blockwise, dict(steps_per_block=2, block_size=2)),
+        ):
+            for sample in (False, True):
+                seen = []
+
+                def forward(ids, t, **kwargs):
+                    seen.append(ids.clone())
+                    return logits
+
+                with self.subTest(method=generate.__name__, sample=sample), \
+                        patch.object(self.model, "forward", side_effect=forward):
+                    out = generate(prompt, gen_len=2, sample=sample, temperature=1e-4,
+                                   editing_threshold=None, **options)
+                    self.assertEqual(out.tolist(), [1, 5, 5])
+                    self.assertEqual((seen[1] == self.cfg.mask_token_id).sum().item(), 1)
+                    self.assertTrue((logits[..., self.cfg.mask_token_id] == 32000).all())
+
+    def test_editing_rechecks_the_committed_token(self):
+        for generate, options in (
+            (self.model.generate, dict(steps=2)),
+            (self.model.generate_blockwise, dict(steps_per_block=2, block_size=2)),
+        ):
+            seen = []
+
+            def forward(ids, t, **kwargs):
+                seen.append(ids[0].tolist())
+                logits = torch.zeros(1, 3, self.cfg.vocab_size)
+                logits[0, 1, 3 if len(seen) == 1 else 4] = 15.0
+                logits[0, 2, 5] = 8.0
+                return logits
+
+            with self.subTest(method=generate.__name__), patch.object(self.model, "forward", side_effect=forward):
+                out = generate(torch.tensor([1]), gen_len=2, editing_threshold=0.5, **options)
+                self.assertEqual(seen[1], [1, 3, 63])
+                self.assertEqual(seen[2], [1, 63, 63])
+                self.assertEqual(out.tolist(), [1, 4, 5])
+
+    def test_generation_reports_nonfinite_logits_before_token_selection(self):
+        for generate in (self.model.generate, self.model.generate_blockwise):
+            for index, value in ((5, torch.inf), (self.cfg.mask_token_id, torch.nan), (7, -torch.inf)):
+                logits = torch.zeros(1, 3, self.cfg.vocab_size)
+                logits[0, 2, index] = value
+                with self.subTest(method=generate.__name__, value=value), \
+                        patch.object(self.model, "forward", return_value=logits), \
+                        self.assertRaisesRegex(ValueError, "non-finite logits.*position 2"):
+                    generate(torch.tensor([1]), gen_len=2)
+
+    def test_generation_rejects_invalid_settings(self):
+        prompt = torch.tensor([1])
+        with self.assertRaisesRegex(ValueError, "steps"):
+            self.model.generate(prompt, gen_len=1, steps=0)
+        for key in ("block_size", "steps_per_block"):
+            with self.assertRaisesRegex(ValueError, key):
+                self.model.generate_blockwise(prompt, gen_len=1, **{key: 0})
+        for generate in (self.model.generate, self.model.generate_blockwise):
+            for temperature in (torch.nan, 1e40, -1.0):
+                with self.assertRaisesRegex(ValueError, "temperature"):
+                    generate(prompt, gen_len=1, temperature=temperature)
+            with self.assertRaisesRegex(ValueError, "gen_len"):
+                generate(prompt, gen_len=-1)
+            self.assertTrue(torch.equal(generate(prompt, gen_len=0), prompt))
+
+    def test_generation_requires_a_non_mask_candidate(self):
+        model = MiniDLLM(DummyConfig(vocab_size=1, mask_token_id=0))
+        for generate in (model.generate, model.generate_blockwise):
+            with self.assertRaisesRegex(ValueError, "no valid token at position 0"):
+                generate(torch.empty(0, dtype=torch.long), gen_len=1)
+
     def test_generation_greedy_and_sampling(self):
         prompt = torch.tensor([1, 2, 3], dtype=torch.long)
         gen_len = 5
@@ -393,20 +468,26 @@ class TestMiniDLLM(unittest.TestCase):
         self.assertEqual(len(out_editing), len(prompt) + gen_len)
         self.assertTrue(torch.equal(out_editing[:len(prompt)], prompt))
 
-        # 4. Verify unmasking progression on a trained model (where unmasked tokens are not mask_token_id)
+        # Check the raw denoising loss separately from the decoder's MASK exclusion.
         trained_model = MiniDLLM(self.cfg)
         opt = torch.optim.AdamW(trained_model.parameters(), lr=0.05)
         target = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]])
+        masked = target.clone()
+        masked[:, 3:] = self.cfg.mask_token_id
+        mask = masked == self.cfg.mask_token_id
+        t = mask.float().mean(dim=-1)
+        with torch.no_grad():
+            before = trained_model.forward_loss(masked, mask, target, t)
         for _ in range(12):
-            t = torch.tensor([0.5])
-            masked = target.clone()
-            masked[:, 3:] = self.cfg.mask_token_id
-            mask = torch.zeros_like(target, dtype=torch.bool)
-            mask[:, 3:] = True
             loss = trained_model.forward_loss(masked, mask, target, t)
             opt.zero_grad()
             loss.backward()
             opt.step()
+        with torch.no_grad():
+            after = trained_model.forward_loss(masked, mask, target, t)
+            self.assertLess(after.item(), before.item())
+            raw_ids = trained_model(masked, t)[mask].argmax(-1)
+            self.assertFalse((raw_ids == self.cfg.mask_token_id).any())
 
         out_trained = trained_model.generate(
             prompt_ids=prompt,
@@ -417,7 +498,6 @@ class TestMiniDLLM(unittest.TestCase):
         )
         self.assertEqual(len(out_trained), len(prompt) + gen_len)
         self.assertTrue(torch.equal(out_trained[:len(prompt)], prompt))
-        # Once trained, predicted tokens should not be mask_token_id
         self.assertFalse((out_trained[len(prompt):] == self.cfg.mask_token_id).any().item())
 
     # --------------------------------------------------------------------------
@@ -500,7 +580,7 @@ class TestMiniDLLM(unittest.TestCase):
             full = self.model.generate_blockwise(prompt, **options)
             self.assertEqual(full.tolist(), [2, 3, 5, eos, 7, eos, 5, eos, 7, eos])
             run.reset_mock()
-            stopped = self.model.generate_blockwise(prompt, eos_token_id=eos, **options)
+            stopped = self.model.generate_blockwise(prompt, eos_token_id=eos, early_eos=False, **options)
             self.assertEqual(stopped.tolist(), full[:4].tolist())
             self.assertEqual(run.call_count, 4)
             no_match = self.model.generate_blockwise(prompt, eos_token_id=3, **options)
@@ -579,6 +659,56 @@ class TestMiniDLLM(unittest.TestCase):
         )
         self.assertEqual(len(out_rep_sample), len(prompt) + gen_len)
         self.assertTrue(torch.equal(out_rep_sample[:len(prompt)], prompt))
+
+    def test_blockwise_repetition_penalty_includes_intrablock_committed_tokens(self):
+        # Token 5 wins step 1; in step 2, token 5 is penalized below token 6 inside the same block.
+        logits = torch.full((1, 3, self.cfg.vocab_size), -10.0)
+        logits[0, 1, 5] = 4.0
+        logits[0, 1, 6] = 1.0
+        logits[0, 2, 5] = 3.0
+        logits[0, 2, 6] = 2.5
+        for options in (
+            dict(block_size=2, steps_per_block=2, sample=False, editing_threshold=None),
+            dict(block_size=2, steps_per_block=2, sample=False, editing_threshold=None, confidence_threshold=0.99),
+        ):
+            with self.subTest(options=options), patch.object(self.model, "forward", return_value=logits):
+                no_pen = self.model.generate_blockwise(torch.tensor([1]), gen_len=2, repetition_penalty=1.0, **options)
+                penalized = self.model.generate_blockwise(torch.tensor([1]), gen_len=2, repetition_penalty=1.5, **options)
+                self.assertEqual(no_pen.tolist(), [1, 5, 5])
+                self.assertEqual(penalized.tolist(), [1, 5, 6])
+
+    def test_zero_temperature_uses_greedy_token_with_unscaled_confidence_order(self):
+        # Position 2 has higher unscaled confidence than position 1; T=0 must still unmask position 2 first.
+        seen = []
+
+        def forward(ids, t, **kwargs):
+            seen.append(ids[0].tolist())
+            logits = torch.full((1, 3, self.cfg.vocab_size), -10.0)
+            logits[0, 1, 5] = 1.0
+            logits[0, 1, 6] = 0.8
+            logits[0, 2, 7] = 5.0
+            return logits
+
+        for sample in (False, True):
+            seen.clear()
+            with self.subTest(sample=sample), patch.object(self.model, "forward", side_effect=forward):
+                out = self.model.generate_blockwise(
+                    torch.tensor([1]), gen_len=2, block_size=2, steps_per_block=2,
+                    temperature=0.0, sample=sample, editing_threshold=None,
+                )
+                self.assertEqual(seen[1], [1, self.cfg.mask_token_id, 7])
+                self.assertEqual(out.tolist(), [1, 5, 7])
+
+        # With confidence_threshold=0.9, T=0 must not squash position 1's ~0.55 confidence to 1.0.
+        trace = []
+        with patch.object(self.model, "forward", side_effect=forward):
+            out = self.model.generate_blockwise(
+                torch.tensor([1]), gen_len=2, block_size=2, steps_per_block=2,
+                temperature=0.0, sample=True, confidence_threshold=0.9, denoise_trace=trace,
+            )
+            self.assertEqual(out.tolist(), [1, 5, 7])
+            self.assertEqual(len(trace), 2)
+            self.assertEqual(trace[0]["committed"], 1)
 
 
 if __name__ == "__main__":
