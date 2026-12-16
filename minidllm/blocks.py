@@ -3,9 +3,6 @@
 import torch
 import torch.nn.functional as F
 
-from . import repetition
-from .visible_recovery import WEIGHT as VISIBLE_ERROR_WEIGHT
-
 
 def build_block_sample(ids, prefix_len, block_size, mask_positions, mask_id, *, allow_empty_prefix=False):
     """Return (masked_ids, targets, pred_mask, time, valid_length).
@@ -65,24 +62,16 @@ def _mean_ce_by_window(logits, targets, positions):
     return sums / positions.sum(dim=1).clamp_min(1)
 
 
-def block_loss(model, batch, device, *, wrong_positions=None, repetition_candidates=None,
-               repetition_weight=repetition.WEIGHT, return_components=False):
+def block_reconstruction(model, batch, device):
+    """Return per-window masked CE and its raw logits, labels and supervision mask."""
     inputs, targets, pred, times, valid = (x.to(device) for x in batch[:5])
     attention = {"key_valid": valid}
     if len(batch) == 6:
         attention["block_ids"] = batch[5].to(device)
     logits = model(inputs, times, **attention)
-    losses = _mean_ce_by_window(logits, targets, pred)
-    mask_loss = losses.mean()
-    repetition_loss = mask_loss.new_zeros(())
-    if wrong_positions is not None:
-        wrong_losses = _mean_ce_by_window(logits, targets, wrong_positions.to(device))
-        losses = losses + VISIBLE_ERROR_WEIGHT * wrong_losses
-    if repetition_candidates is not None:
-        repeat_losses = repetition.loss_by_window(logits, pred, repetition_candidates)
-        repetition_loss = repeat_losses.mean()
-        losses = losses + repetition_weight * repeat_losses
-    loss = losses.mean()
-    if return_components:
-        return loss, {"mask_loss": mask_loss.detach(), "repetition_loss": repetition_loss.detach()}
-    return loss
+    return _mean_ce_by_window(logits, targets, pred), logits, targets, pred
+
+
+def block_loss(model, batch, device):
+    losses, _, _, _ = block_reconstruction(model, batch, device)
+    return losses.mean()

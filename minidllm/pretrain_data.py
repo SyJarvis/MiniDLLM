@@ -21,6 +21,8 @@ VERSION = 1
 BLOCK_CAUSAL_RECIPE = "block_causal_1024"
 BLOCK_CAUSAL_CONTEXT = 1024
 BLOCK_CAUSAL_SIZE = 16
+BLOCK_SAMPLING_MODES = ("random_two", "all_blocks")
+MASK_SAMPLING_MODES = ("full_partial_50pct", "uniform_context")
 TOTAL_ROWS = 8468827
 TRAIN_ROWS = 7621944
 INDEX = struct.Struct("<QI")
@@ -192,38 +194,80 @@ def prepare(path, cache, data, total_rows=TOTAL_ROWS, train_rows=TRAIN_ROWS, eva
 
 
 class CachedBlocks(Dataset):
-    def __init__(self, cache, split, block_size, mask_id, seed=0, recipe="legacy"):
-        manifest_path = Path(cache) / "manifest.json"
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
-        dtype = "<u2"
-        if manifest.get("version") == PARQUET_CACHE_VERSION:
-            if (manifest.get("token_dtype") != "<u4" or manifest.get("mask_id") != mask_id
-                    or manifest.get("pretrain_recipe") != recipe):
-                raise ValueError("Parquet cache token type, mask or recipe mismatch")
-            dtype = "<u4"
-        self.index = np.memmap(os.path.join(cache, split + ".index"), dtype=INDEX_DTYPE, mode="r")
-        self.tokens = np.memmap(os.path.join(cache, split + ".tokens"), dtype=dtype, mode="r")
+    def __init__(self, cache, split, block_size, mask_id, seed=0, recipe="legacy", *,
+                 block_sampling="random_two", mask_sampling="full_partial_50pct", holdout=None):
+        if block_sampling not in BLOCK_SAMPLING_MODES:
+            raise ValueError("unknown block sampling mode")
+        if block_sampling != "random_two" and recipe != BLOCK_CAUSAL_RECIPE:
+            raise ValueError("all_blocks sampling requires block_causal_1024")
+        if mask_sampling not in MASK_SAMPLING_MODES:
+            raise ValueError("unknown mask sampling mode")
+        if mask_sampling != "full_partial_50pct" and recipe != BLOCK_CAUSAL_RECIPE:
+            raise ValueError("uniform_context sampling requires block_causal_1024")
+        if holdout is not None:
+            if cache is not None or split != "holdout":
+                raise ValueError("in-memory holdout requires split=holdout and no cache")
+            self.index, self.tokens = holdout
+        else:
+            manifest_path = Path(cache) / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
+            dtype = "<u2"
+            if manifest.get("version") == PARQUET_CACHE_VERSION:
+                if (manifest.get("token_dtype") != "<u4" or manifest.get("mask_id") != mask_id
+                        or manifest.get("pretrain_recipe") != recipe):
+                    raise ValueError("Parquet cache token type, mask or recipe mismatch")
+                dtype = "<u4"
+            self.index = np.memmap(os.path.join(cache, split + ".index"), dtype=INDEX_DTYPE, mode="r")
+            self.tokens = np.memmap(os.path.join(cache, split + ".tokens"), dtype=dtype, mode="r")
         self.block_size, self.mask_id, self.seed, self.epoch = block_size, mask_id, seed, 0
         if recipe not in ("legacy", BLOCK_CAUSAL_RECIPE) or (recipe == BLOCK_CAUSAL_RECIPE and block_size != BLOCK_CAUSAL_SIZE):
             raise ValueError("invalid pretraining recipe or block size")
         self.recipe = recipe
+        self.block_sampling = block_sampling
+        self.mask_sampling = mask_sampling if split == "train" else "full_partial_50pct"
+        self._block_ends = None
+        if block_sampling == "all_blocks":
+            lengths = self.index["length"].astype(np.int64)
+            self._block_ends = np.cumsum((lengths + block_size - 1) // block_size)
 
     def __len__(self):
+        if self._block_ends is not None:
+            return int(self._block_ends[-1])
         return len(self.index) * 2
 
     def __getitem__(self, index):
-        offset, length = self.index[index // 2]
+        if self._block_ends is None:
+            document = index // 2
+        else:
+            if not 0 <= index < len(self):
+                raise IndexError(index)
+            document = int(self._block_ends.searchsorted(index, side="right"))
+        offset, length = self.index[document]
         ids = torch.from_numpy(np.array(self.tokens[int(offset):int(offset) + int(length)], dtype=np.int64))
         rng = random.Random((self.seed * 1000003 + self.epoch * 1000000007 + index) & ((1 << 64) - 1))
         n = len(ids)
         if self.recipe == BLOCK_CAUSAL_RECIPE:
-            # Two uniformly drawn document-aligned blocks per row and epoch.
             width = self.block_size
-            prefix = rng.randrange((n + width - 1) // width) * width
+            if self._block_ends is None:
+                # Preserve the historical two-window random trajectory exactly.
+                prefix = rng.randrange((n + width - 1) // width) * width
+            else:
+                previous_end = int(self._block_ends[document - 1]) if document else 0
+                prefix = (index - previous_end) * width
             size = min(width, n - prefix)
-            full = self.epoch % 2 == index % 2 or size == 1
-            masked_count = size if full else rng.randint(1, size - 1)
-            positions = range(size) if full else rng.sample(range(size), masked_count)
+            if self.mask_sampling == "uniform_context":
+                # A first block has no history. Keep one real token visible there.
+                maximum = size if prefix else size - 1
+                if maximum < 1:
+                    raise ValueError("uniform_context needs at least two tokens in the first block")
+                masked_count = rng.randint(1, maximum)
+            else:
+                # Avoid binding full masks to even block positions in all_blocks.
+                # Preserve the historical random_two draws exactly.
+                full = ((self.epoch % 2 == index % 2 if self._block_ends is None
+                         else rng.random() < 0.5) or size == 1)
+                masked_count = size if full else rng.randint(1, size - 1)
+            positions = range(size) if masked_count == size else rng.sample(range(size), masked_count)
             if size < width:
                 ids = torch.cat((ids, ids.new_full((width - size,), self.mask_id)))
             sample = build_block_sample(ids, prefix, width, positions, self.mask_id, allow_empty_prefix=True)

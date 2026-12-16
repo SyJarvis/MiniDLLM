@@ -63,7 +63,7 @@ def verify_lineage(parent, child, parent_sha, child_sha, cfg, manifest, pretrain
             'pretrain weights must be the completed random-initialized epoch on this run cache')
     contract = child['resume_contract']
     require(child.get('model_version') == 'v3-blockwise-800m-sft' and child.get('format_version') == 2
-            and child['initialization'] == 'epoch1_weights_only_fresh_optimizer'
+            and child['initialization'] == 'weights_only_fresh_optimizer'
             and child['pretrain_recipe'] == recipe and 'parent_step' not in child
             and child['step'] == contract['total_steps'] == contract['sft_steps'] == 10000
             and child['sample_cursor'] == 1280000 and child['epoch'] == 0

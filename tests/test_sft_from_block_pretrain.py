@@ -36,7 +36,7 @@ def test_first_sft_from_block_pretrain_is_bounded_and_resumable(tmp_path, monkey
     assert {p.name for p in tmp_path.glob("sft.pt.step*")} == {"sft.pt.step1", "sft.pt.step2", "sft.pt.step3"}
     end = torch.load(tmp_path / "sft.pt.step3", weights_only=True)
     assert end["format_version"] == 2 and end["step"] == 3 and end["sample_cursor"] == 6
-    assert end["initialization"] == "epoch1_weights_only_fresh_optimizer"
+    assert end["initialization"] == "weights_only_fresh_optimizer"
     assert end["pretrain_recipe"] == "block_causal_1024" and "parent_step" not in end
     assert end["config"]["max_seq_len"] == 1024 and end["init_sha256"] == trainer.file_sha(initial)
     assert end["config"]["use_qk_norm"] is True

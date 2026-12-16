@@ -76,7 +76,7 @@ def test_new_lineage_and_heldout_fixture(tmp_path):
     manifest = dict(manifest, fingerprint=evaluate.SFT_FP)
     con = dict(config=model_config(cfg), attention_mode='block_causal', tail_mode='fixed_visible', global_batch_size=128,
                init_sha256='parent', cache_fingerprint=evaluate.SFT_FP, sft_steps=10000, total_steps=10000)
-    child = dict(model_version='v3-blockwise-800m-sft', format_version=2, initialization='epoch1_weights_only_fresh_optimizer',
+    child = dict(model_version='v3-blockwise-800m-sft', format_version=2, initialization='weights_only_fresh_optimizer',
                  pretrain_recipe='block_causal_1024', sample_cursor=1280000, epoch=0, step=10000, eval_loss=4., config=model_config(cfg),
                  cache_fingerprint=evaluate.SFT_FP, init_sha256='parent', manifest=manifest, resume_contract=con, sft_settings=con)
     evaluate.verify_lineage(parent, child, 'parent', 'child', cfg, manifest, parent['manifest'])

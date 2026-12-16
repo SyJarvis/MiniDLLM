@@ -1,446 +1,243 @@
-import hashlib
-import inspect
+"""Exercise the V4 trainer with real packing, masking, model and AdamW updates."""
+
+from datetime import timedelta
 import json
 import math
-import os
-import subprocess
-import sys
-import tempfile
-import unittest
-from pathlib import Path
 from types import SimpleNamespace
-from unittest import mock
+from unittest.mock import patch
 
+import pytest
 import torch
+import torch.distributed as dist
+from torch.utils.data import default_collate
 
-from minidllm.pretrain_data import BLOCK_CAUSAL_RECIPE, CachedBlocks, epoch_indices, prepare
 from minidllm import pretrain as trainer
+from minidllm.config import MiniDLLMConfig
+from minidllm.packed_data import PackedDataset, prepare_v4
+from resume_helpers import assert_same
 
 
-class TinyData:
-    def __init__(self, path):
-        self.config = SimpleNamespace(max_seq_len=16, vocab_size=32, tokenizer_path=path)
-
-    def encode(self, text, max_len):
-        return list(range(min(len(text), max_len)))
-
-
-class TinyModel(torch.nn.Module):
-    def __init__(self, cfg):
-        super().__init__()
-        self.weight = torch.nn.Parameter(torch.tensor(1.0))
-
-    def forward(self, inputs, times, key_valid=None):
-        return self.weight * inputs[:, 0].float()
-
-
-def worker():
-    cfg = trainer.config_800m()
-    cfg.vocab_size, cfg.mask_token_id = 32, 31
-    cfg.d_model, cfg.n_layers, cfg.n_heads, cfg.head_dim, cfg.ffn_hidden_dim = 16, 1, 2, 8, 64
-    cfg.max_seq_len, cfg.grad_clip = 16, 1000.0
-    with mock.patch.object(trainer, "config_800m", return_value=cfg), \
-         mock.patch.object(trainer, "MiniDLLM", new=TinyModel), \
-         mock.patch.object(trainer, "block_loss", side_effect=lambda model, batch, device:
-                           model(batch[0], batch[3], key_valid=batch[4]).mean()), \
-         mock.patch.object(trainer, "build_optimizer", side_effect=lambda model, cfg:
-                           torch.optim.SGD(model.parameters(), lr=cfg.lr)):
-        trainer.main(["--mode", "train", "--cache", os.environ["CACHE"], "--out", os.environ["OUT"],
-                      "--epoch", os.environ["EPOCH"], "--backend", "gloo", "--eval_rows", "256",
-                      "--batch_size", os.environ.get("TEST_BATCH_SIZE", "2"),
-                      "--global_batch_size", "8", "--warmup_steps", "0",
-                      "--lr", "0.01", "--log_every", "1", "--save_every", "1", "--keep_last", "2",
-                      "--expected_data_sha256", "test", "--expected_tokenizer_sha256", "test-tokenizer"] +
-                     (["--resume", os.environ["RESUME"]] if os.environ.get("RESUME") else []))
+@pytest.fixture
+def run_dir(tmp_path):
+    tokenizer = tmp_path / "tokenizer"
+    tokenizer.mkdir()
+    data = SimpleNamespace(
+        config=SimpleNamespace(tokenizer_path=tokenizer, vocab_size=64, mask_token_id=63),
+        tokenizer=SimpleNamespace(eos_token_id=2),
+        encode=lambda text, max_len: list(map(int, text.split()))[:max_len])
+    raw = tmp_path / "raw.jsonl"
+    # 17 blocks pack into nine short rows. The last update has one real row.
+    with raw.open("w") as stream:
+        for n in (5, 7, 10, 12, 16, 17, 27, 32, 33, 35, 8):
+            print(json.dumps({"text": " ".join(str(i + 3) for i in range(n - 1))}), file=stream)
+    prepare_v4(raw, tmp_path / "cache", data, total_rows=11, train_rows=10, eval_rows=1)
+    return tmp_path
 
 
-def make_controlled_cache(folder):
-    """A valid cache fixture with repeated token content, not a corpus-diversity test."""
-    cache = os.path.join(folder, "cache")
-    os.mkdir(cache)
-    for name in ("train", "holdout"):
-        count = 5 if name == "train" else 256
-        with open(os.path.join(cache, name + ".tokens"), "wb") as file:
-            file.write(bytes([1, 0, 2, 0, 3, 0, 4, 0]) * count)
-        with open(os.path.join(cache, name + ".index"), "wb") as file:
-            file.write(bytes([0] * 8 + [4, 0, 0, 0]) * count)
-    sha = {}
-    for name in ("train.tokens", "train.index", "holdout.tokens", "holdout.index"):
-        with open(os.path.join(cache, name), "rb") as file:
-            sha[name] = hashlib.sha256(file.read()).hexdigest()
-    manifest = {"version": 1, "total_rows": 8468827, "train_rows": 7621944,
-                "eval_rows": 256, "file_sha256": sha, "stats": {"train": 5},
-                "vocab_size": 32, "max_seq_len": 16,
-                "raw_sha256": "test", "tokenizer_sha256": "test-tokenizer", "text_sha256": {}}
-    with open(os.path.join(cache, "manifest.json"), "w") as file:
-        json.dump(manifest, file)
-    return cache
+def _tiny(device, dropout=0.0):
+    cfg = MiniDLLMConfig(vocab_size=64, mask_token_id=63, d_model=16, n_heads=2, n_layers=1,
+                         head_dim=8, max_seq_len=32, dropout=dropout, device=device)
+    cfg.ffn_hidden_dim, cfg.block_time_mode = 32, "clean_history"
+    return cfg
 
 
-class TestPretrain(unittest.TestCase):
-    def test_block_causal_cache_and_document_aligned_samples(self):
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            data = TinyData(folder)
-            data.config.max_seq_len, data.config.mask_token_id = 1024, 31
-            data.config.tokenizer_path = root / "tokenizer"
-            data.config.tokenizer_path.mkdir()
-            data.tokenizer = SimpleNamespace(eos_token_id=2)
-            data.encode = lambda text, max_len: [2 if c == "!" else 5 for c in text[:max_len]]
-            rows = ["a" * 18, "b" * 1024, "c" * 1025, "dddd!", "ee!eee", "fffff"]
-            raw, cache = root / "raw.jsonl", root / "cache"
-            raw.write_text("".join(json.dumps({"text": text}) + "\n" for text in rows))
-            manifest = prepare(raw, cache, data, 6, 5, 1, recipe=BLOCK_CAUSAL_RECIPE)
-            self.assertEqual((manifest["version"], manifest["eos_id"]), (2, 2))
-            self.assertEqual(manifest["stats"]["embedded_special"], 1)
-            self.assertEqual(manifest["stats"]["documents_without_eos_at_cap"], 2)
-            with self.assertRaises(FileExistsError):
-                prepare(raw, cache, data, 6, 5, 1)
-            blocks = CachedBlocks(cache, "train", 16, 31, recipe=BLOCK_CAUSAL_RECIPE)
-            self.assertEqual(blocks.index["length"].tolist(), [19, 1024, 1024, 5])
-            self.assertEqual(int((blocks.tokens == 2).sum()), 2)
-            seen = set()
-            for epoch in range(16):
-                blocks.epoch = epoch
-                for index in (0, 1):
-                    inputs, targets, pred, time, length, ids = blocks[index]
-                    self.assertIn(length, (16, 32))
-                    torch.testing.assert_close(ids, torch.arange(length) // 16)
-                    start, size = length - 16, min(16, 19 - (length - 16))
-                    self.assertFalse(pred[0, :start].any())
-                    self.assertTrue(pred.any())
-                    self.assertTrue((inputs[pred] == 31).all())
-                    self.assertTrue((targets[pred] != 31).all())
-                    self.assertAlmostEqual(time.item(), pred.sum().item() / size, places=6)
-                    seen.add((start, pred.sum().item() == size))
-                    if start:
-                        self.assertEqual(targets[0, 18].item(), 2)
-                        self.assertTrue((inputs[0, 19:] == 31).all())
-                        self.assertFalse(pred[0, 19:].any())
-            self.assertEqual(seen, {(0, True), (0, False), (16, True), (16, False)})
-            plan = trainer.schedule_for_rows(100, 1, 1, 4, 2, single_epoch=True)
-            self.assertEqual(plan["decay_steps"], 50)
-            self.assertEqual(trainer.lr_at(49, 1e-4, 2, 50), 0.0)
-
-    def test_prepare_explicit_paths_and_sha(self):
-        with tempfile.TemporaryDirectory() as folder:
-            raw = os.path.join(folder, "data.jsonl")
-            tokenizer = os.path.join(folder, "tokenizer")
-            cache = os.path.join(folder, "cache")
-            os.mkdir(tokenizer)
-            with open(raw, "w", encoding="utf-8") as file:
-                file.write('{"text":"test"}\n')
-            with open(raw, "rb") as file:
-                expected_sha = hashlib.sha256(file.read()).hexdigest()
-            with mock.patch.object(trainer, "MiniDLLMData") as data_type, \
-                 mock.patch.object(trainer, "prepare", return_value={"raw_sha256": expected_sha}) as prepare_cache:
-                with self.assertRaises(SystemExit) as missing:
-                    trainer.main(["--mode", "prepare", "--cache", cache, "--data_path", raw])
-                self.assertEqual(missing.exception.code, 2)
-                data_type.assert_not_called()
-                trainer.main(["--mode", "prepare", "--cache", cache, "--data_path", raw,
-                              "--tokenizer_path", tokenizer, "--expected_data_sha256", expected_sha])
-                self.assertEqual(data_type.call_args.args[0].tokenizer_path, tokenizer)
-                self.assertEqual(prepare_cache.call_args.args[:2], (raw, cache))
-                self.assertIs(prepare_cache.call_args.args[2], data_type.return_value)
-                with self.assertRaises(SystemExit):
-                    trainer.main(["--mode", "prepare", "--cache", cache, "--data_path", raw,
-                                  "--tokenizer_path", tokenizer, "--expected_data_sha256", "wrong"])
-
-    def test_train_probe_reject_sha_without_tokenizer_or_ddp(self):
-        with tempfile.TemporaryDirectory() as folder:
-            cache = make_controlled_cache(folder)
-            args = ["--cache", cache, "--expected_data_sha256", "test",
-                    "--expected_tokenizer_sha256", "test-tokenizer"]
-            with mock.patch.object(trainer, "MiniDLLMData") as data_type, \
-                 mock.patch.object(trainer.dist, "init_process_group") as init_group, \
-                 mock.patch.dict(os.environ, {"WORLD_SIZE": "1", "RANK": "0", "LOCAL_RANK": "0"}):
-                for mode in ("probe", "train"):
-                    base = ["--mode", mode, "--backend", "gloo", *args]
-                    if mode == "train":
-                        base.extend(["--out", os.path.join(folder, "model.pt")])
-                    with self.assertRaises(SystemExit):
-                        trainer.main(["--mode", mode, "--backend", "gloo", "--cache", cache] +
-                                     (["--out", os.path.join(folder, "model.pt")] if mode == "train" else []))
-                    for override in (["--expected_data_sha256", "wrong"],
-                                     ["--expected_tokenizer_sha256", "wrong"]):
-                        with self.assertRaises(SystemExit):
-                            trainer.main(base + override)
-                    init_group.side_effect = RuntimeError("preflight passed; no DDP started")
-                    with self.assertRaisesRegex(RuntimeError, "preflight passed"):
-                        trainer.main(base)
-                    init_group.side_effect = None
-                data_type.assert_not_called()
-                self.assertEqual(init_group.call_count, 2)
-
-    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for SDPA backward regression")
-    def test_masked_sdpa_low_lse_backward_is_finite(self):
-        previous_tf32 = torch.backends.cuda.matmul.allow_tf32
-        previous_cudnn = torch.backends.cuda.cudnn_sdp_enabled()
-        try:
-            trainer.configure_cuda_backends()
-            generator = torch.Generator(device="cuda").manual_seed(0)
-            for length in (64, 192, 320):
-                with self.subTest(length=length):
-                    shape = (1, 1, length, 128)
-                    q = torch.randn(shape, device="cuda", dtype=torch.bfloat16,
-                                    generator=generator) * 0.1
-                    k = torch.randn(shape, device="cuda", dtype=torch.bfloat16,
-                                    generator=generator) * 0.1
-                    v = torch.randn(shape, device="cuda", dtype=torch.bfloat16,
-                                    generator=generator)
-                    q[..., 0] = 1.0
-                    k[..., 0] = -120 * math.sqrt(128)
-                    q.requires_grad_()
-                    k.requires_grad_()
-                    v.requires_grad_()
-                    mask = torch.ones((1, 1, 1, length), device="cuda", dtype=torch.bool)
-                    with torch.autocast("cuda", dtype=torch.bfloat16):
-                        out = torch.nn.functional.scaled_dot_product_attention(
-                            q, k, v, attn_mask=mask, dropout_p=0.0, is_causal=False)
-                    self.assertTrue(torch.isfinite(out).all().item())
-                    dout = torch.randn(shape, device="cuda", dtype=torch.bfloat16,
-                                       generator=generator)
-                    out.backward(dout)
-                    for name, tensor in (("q", q), ("k", k), ("v", v)):
-                        self.assertTrue(torch.isfinite(tensor.grad).all().item(), name)
-        finally:
-            torch.backends.cuda.matmul.allow_tf32 = previous_tf32
-            torch.backends.cuda.enable_cudnn_sdp(previous_cudnn)
-
-    def test_config_parameter_count_meta(self):
-        with torch.device("meta"):
-            model = trainer.MiniDLLM(trainer.config_800m())
-        self.assertEqual(sum(p.numel() for p in model.parameters()), 804652544)
-        self.assertIsNot(model.token_emb.weight, model.lm_head.weight)
-
-    def test_split_exact_dedup_fixed_holdout_and_cache_collision(self):
-        with tempfile.TemporaryDirectory() as folder:
-            path, cache = os.path.join(folder, "raw.jsonl"), os.path.join(folder, "cache")
-            rows = ["hello", "hello", "xy", "world", None, "train"]
-            rows += ["hello", "hold", "hold", "fine"]
-            with open(path, "w") as file:
-                for text in rows:
-                    file.write(json.dumps({"text": text}) + "\n")
-            tokenizer = os.path.join(folder, "tokenizer")
-            os.mkdir(tokenizer)
-            info = prepare(path, cache, TinyData(tokenizer), total_rows=10, train_rows=6, eval_rows=2)
-            self.assertEqual(info["stats"], dict(raw_rows=10, train=3, holdout=2, invalid=1,
-                          short=1, train_duplicates=1, holdout_train_duplicates=1,
-                          holdout_duplicates=1))
-            self.assertEqual(len(CachedBlocks(cache, "train", 2, 31)), 6)
-            self.assertEqual(len(CachedBlocks(cache, "holdout", 2, 31)), 4)
-            self.assertEqual(prepare(path, cache, TinyData(tokenizer), total_rows=10,
-                                     train_rows=6, eval_rows=2), info)
-            with open(path, "a") as file:
-                file.write(json.dumps({"text": "extra"}) + "\n")
-            with self.assertRaises(FileExistsError):
-                prepare(path, cache, TinyData(tokenizer), total_rows=10, train_rows=6, eval_rows=2)
-            with self.assertRaises(ValueError):
-                prepare(path, os.path.join(folder, "bad"), TinyData(tokenizer), total_rows=10, train_rows=6, eval_rows=2)
-
-    def test_no_padding_partition_and_scaled_gradient(self):
-        for world in (1, 2, 4, 8):
-            for n in (max(2, world), 64, 65, 66, 67, 68, 70, 71, 72, 73,
-                      127, 128, 129, 130):
-                if n < world:
-                    continue
-                for epoch in (0, 1):
-                    per_rank = [list(trainer.batches(range(n), 3, epoch, rank, world, 64, 2))
-                                for rank in range(world)]
-                    self.assertTrue(all(len(x) == len(per_rank[0]) for x in per_rank))
-                    used = [i for rank in per_rank for _, _, batch in rank for i in batch]
-                    self.assertEqual(sorted(used), list(range(n)))
-                    for batches in per_rank:
-                        self.assertTrue(all(0 < len(batch) <= 2 for _, _, batch in batches))
-                    self.assertEqual(sum(last for _, last, _ in per_rank[0]),
-                                      sum(last for _, last, _ in per_rank[-1]))
-        sparse = [list(trainer.batches(range(73), 3, 0, rank, 8, 64, 1)) for rank in range(8)]
-        self.assertTrue(any(not indices for batches in sparse for _, _, indices in batches))
-        self.assertEqual(sorted(index for batches in sparse for _, _, indices in batches
-                                for index in indices), list(range(73)))
-        self.assertTrue(all(len(batches) == len(sparse[0]) for batches in sparse))
-        self.assertTrue(all(len(indices) <= 1 for batches in sparse for _, _, indices in batches))
-        n = 65
-        a, b = epoch_indices(n, 3, 0)
-        self.assertEqual(len({(a * i + b) % n for i in range(n)}), n)
-        # Simulate DDP's rank-average on scalar per-sample gradient i.
-        for world in (1, 2, 4, 8):
-            for n in (65, 66, 71, 73, 129):
-                ranks = [list(trainer.batches(range(n), 3, 0, r, world, 64, 2)) for r in range(world)]
-                for update in range(sum(last for _, last, _ in ranks[0])):
-                    all_indices, scaled_sum = [], 0.0
-                    for rank_batches in ranks:
-                        current = 0
-                        for group, final, indices in rank_batches:
-                            if current == update:
-                                all_indices.extend(indices)
-                                scaled_sum += sum(indices) / group
-                            if final:
-                                current += 1
-                    self.assertAlmostEqual(scaled_sum, sum(all_indices) / len(all_indices))
-
-    def test_checkpoint_atomic_no_replace(self):
-        with tempfile.TemporaryDirectory() as folder:
-            path = os.path.join(folder, "checkpoint.pt")
-            trainer.atomic_new_save({"step": 1}, path)
-            with self.assertRaises(FileExistsError):
-                trainer.atomic_new_save({"step": 2}, path)
-            self.assertEqual(torch.load(path, weights_only=True)["step"], 1)
-            self.assertEqual(os.listdir(folder), ["checkpoint.pt"])
-
-    def test_resume_replays_no_indices_and_lr_continues(self):
-        for world in (1, 2, 4, 8):
-            rank_sequences = []
-            for epoch in (0, 1):
-                sequence = [index for rank in range(world)
-                            for _, _, indices in trainer.batches(range(65), 13, epoch, rank, world, 64, 2)
-                            for index in indices]
-                self.assertEqual(sorted(sequence), list(range(65)))
-                rank_sequences.append(sequence)
-            self.assertNotEqual(rank_sequences[0], rank_sequences[1])
-        self.assertNotEqual(trainer.lr_at(0, 1e-4, 2, 8), trainer.lr_at(2, 1e-4, 2, 8))
-        self.assertEqual(trainer.lr_at(1, 1e-4, 2, 8), 1e-4)
-
-    def test_two_epoch_horizon_and_tail(self):
-        for world in (1, 2, 4, 8):
-            for rows in (world, 31, 32, 33, 34, 65, 127, 3800000):
-                plan = trainer.schedule_for_rows(rows, world, 1, 64, 0)
-                if rows < 1000:
-                    observed = sum(final for _, final, _ in trainer.batches(
-                        range(rows * 2), 0, 0, 0, world, 64, 1))
-                    self.assertEqual(plan["updates_per_epoch"], observed)
-                self.assertEqual(plan["two_epoch_updates"], plan["updates_per_epoch"] * 2)
-                self.assertEqual(plan["decay_steps"], plan["two_epoch_updates"])
-                self.assertGreater(trainer.lr_at(plan["updates_per_epoch"] - 1, 1e-4, 0,
-                                                 plan["decay_steps"]), 0)
-                self.assertEqual(trainer.lr_at(plan["decay_steps"] - 1, 1e-4, 0,
-                                               plan["decay_steps"]), 0)
-        override = trainer.schedule_for_rows(100, 8, 1, 64, 5, 20, "comparison budget")
-        self.assertEqual(override["decay_source"], "explicit_override")
-        self.assertEqual(override["decay_reason"], "comparison budget")
-        self.assertEqual(override, trainer.schedule_for_rows(100, 8, 1, 64, 5,
-                                                            20, "comparison budget"))
-        self.assertNotEqual(override, trainer.schedule_for_rows(100, 8, 1, 64, 5))
-        self.assertGreater(trainer.lr_at(override["updates_per_epoch"], 1e-4, 5,
-                                          override["decay_steps"]), 0)
-        with self.assertRaises(ValueError):
-            trainer.schedule_for_rows(100, 8, 1, 64, 5, 20)
-        with self.assertRaises(ValueError):
-            trainer.schedule_for_rows(100, 8, 1, 64, 5, 3, "too short")
-        with self.assertRaises(ValueError):
-            trainer.schedule_for_rows(100, 8, 1, 64, 5, 20, " ")
-
-    def test_probe_cpu_data_gate(self):
-        trainer.check_data_fraction(0.30, 0.30)
-        with self.assertRaisesRegex(ValueError, "CPU batch construction share.*profile before training approval"):
-            trainer.check_data_fraction(0.31, 0.30)
-
-    def test_probe_does_not_synchronize_each_microbatch(self):
-        source = inspect.getsource(trainer.main)
-        self.assertEqual(source.count("torch.cuda.synchronize(device)"), 2)
-        self.assertIn("if args.mode == \"probe\" and updates == warmup:", source)
-        self.assertIn("if args.mode == \"probe\" and updates == warmup + measured:", source)
-
-    def test_seeded_initialization_and_rank_rng(self):
-        initialized = []
-        after = []
-        for rank in (0, 1):
-            initialized.append(trainer.seed_model_then_rank(
-                42, rank, lambda: torch.nn.Linear(3, 3)).weight.detach().clone())
-            after.append(torch.rand(3))
-        self.assertTrue(torch.equal(*initialized))
-        self.assertFalse(torch.equal(*after))
-
-    def test_controlled_cache_fixture_and_update_count(self):
-        with tempfile.TemporaryDirectory() as folder:
-            cache = make_controlled_cache(folder)
-            train = CachedBlocks(cache, "train", 16, 31)
-            heldout = CachedBlocks(cache, "holdout", 16, 31)
-            self.assertEqual((len(train), len(heldout)), (10, 512))
-            # Each index points to the same valid four-token prefix; intentionally
-            # tests the DDP/checkpoint path, not distinct training examples.
-            self.assertTrue(all(int(record["offset"]) == 0 and int(record["length"]) == 4
-                                for record in train.index))
-            self.assertEqual(train[0][1][0].tolist(), [1, 2, 3, 4])
-            self.assertEqual(heldout[-1][1][0].tolist(), [1, 2, 3, 4])
-            updates = [sum(final for _, final, _ in trainer.batches(train, 0, 0, rank, 2, 8, 2))
-                       for rank in (0, 1)]
-            self.assertEqual(updates, [2, 2])  # eight windows + two-window tail
-            plan = trainer.schedule_for_rows(5, 2, 2, 8, 0)
-            self.assertEqual((plan["updates_per_epoch"], plan["two_epoch_updates"]), (2, 4))
-            eight = [list(trainer.batches(train, 0, 0, rank, 8, 8, 1)) for rank in range(8)]
-            self.assertEqual(sorted(i for rank in eight for _, _, indices in rank for i in indices),
-                             list(range(10)))
-            self.assertTrue(any(not indices for rank in eight for _, _, indices in rank))
-            self.assertTrue(all(sum(final for _, final, _ in rank) == 1 for rank in eight))
-            self.assertEqual(trainer.schedule_for_rows(5, 8, 1, 8, 0)["updates_per_epoch"], 1)
-
-    @unittest.skipIf(sys.platform == "darwin", "macOS torchrun TCPStore rendezvous unavailable here; run on Linux")
-    def test_gloo_resume_and_no_overwrite(self):
-        with tempfile.TemporaryDirectory() as folder:
-            cache = make_controlled_cache(folder)
-            out = os.path.join(folder, "model.pt")
-            root = os.path.dirname(os.path.dirname(__file__))
-            env = dict(os.environ, CACHE=cache, OUT=out, OMP_NUM_THREADS="1",
-                       PYTHONPATH=os.pathsep.join(filter(None, (root, os.environ.get("PYTHONPATH")))))
-            def run(epoch, resume=None):
-                return subprocess.run([sys.executable, "-m", "torch.distributed.run", "--standalone",
-                                       "--nproc_per_node=2", __file__, "--worker"],
-                                      env=dict(env, EPOCH=str(epoch), **({"RESUME": resume} if resume else {})),
-                                      text=True, capture_output=True, timeout=120)
-            first = run(1)
-            self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
-            self.assertIn("[eval] epoch=1", first.stdout)
-            self.assertFalse(os.path.exists(out))
-            first_checkpoint = torch.load(out + ".epoch1", map_location="cpu", weights_only=False)
-            self.assertEqual(first_checkpoint["step"], 2)
-            self.assertEqual(first_checkpoint["schedule"]["updates_per_epoch"], 2)
-            self.assertTrue(os.path.isfile(out + ".step2"))
-            second = run(2, out + ".epoch1")
-            self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
-            ckpt = torch.load(out, map_location="cpu", weights_only=False)
-            self.assertEqual((ckpt["epoch"], ckpt["sampler_epoch"], ckpt["step"]), (2, 2, 4))
-            self.assertEqual(ckpt["schedule"], first_checkpoint["schedule"])
-            self.assertEqual(len(ckpt["rng_states"]), 2)
-            self.assertIn("optimizer_state_dict", ckpt)
-            self.assertTrue(os.path.isfile(out + ".epoch1"))
-            self.assertEqual({p.name for p in Path(folder).glob("model.pt.step*")},
-                             {"model.pt.step3", "model.pt.step4"})
-            again = run(2, out + ".epoch1")
-            self.assertNotEqual(again.returncode, 0)
-            self.assertIn("checkpoint already exists", again.stderr)
-
-    @unittest.skipIf(sys.platform == "darwin", "macOS torchrun TCPStore rendezvous unavailable here; run on Linux")
-    def test_gloo_eight_rank_merged_tail_and_no_overwrite(self):
-        with tempfile.TemporaryDirectory() as folder:
-            cache = make_controlled_cache(folder)  # five rows -> ten windows, one merged update
-            out = os.path.join(folder, "eight-rank.pt")  # independent of the two-rank test
-            root = os.path.dirname(os.path.dirname(__file__))
-            env = dict(os.environ, CACHE=cache, OUT=out, EPOCH="1", TEST_BATCH_SIZE="1",
-                       OMP_NUM_THREADS="1",
-                       PYTHONPATH=os.pathsep.join(filter(None, (root, os.environ.get("PYTHONPATH")))))
-
-            def run():
-                return subprocess.run([sys.executable, "-m", "torch.distributed.run", "--standalone",
-                                       "--nproc_per_node=8", __file__, "--worker"],
-                                      env=env, text=True, capture_output=True, timeout=240)
-
-            first = run()
-            self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
-            self.assertIn("[eval] epoch=1", first.stdout)
-            self.assertFalse(os.path.exists(out))
-            checkpoint = torch.load(out + ".epoch1", map_location="cpu", weights_only=False)
-            self.assertEqual((checkpoint["epoch"], checkpoint["step"]), (1, 1))
-            self.assertEqual(checkpoint["schedule"]["world_size"], 8)
-            self.assertEqual(checkpoint["schedule"]["updates_per_epoch"], 1)
-            self.assertEqual(len(checkpoint["rng_states"]), 8)
-            self.assertTrue(math.isfinite(checkpoint["eval_loss"]))
-            again = run()
-            self.assertNotEqual(again.returncode, 0)
-            self.assertIn("checkpoint already exists", again.stderr)
-            self.assertEqual(torch.load(out + ".epoch1", map_location="cpu", weights_only=False)["step"], 1)
+def _run(root, name, *extra, dropout=0.0):
+    with patch.object(trainer, "SEQ_LEN", 32), patch.object(
+            trainer, "config_800m", side_effect=lambda device: _tiny(device, dropout)):
+        trainer.main(["--cache", str(root / "cache"), "--out", str(root / name), "--backend", "gloo",
+                      "--global_batch_size", "4", "--batch_size", "1", "--save_every", "1", *extra])
 
 
-if __name__ == "__main__" and "--worker" in sys.argv:
-    worker()
+def _read(path):
+    return torch.load(path, map_location="cpu", weights_only=True)
+
+
+def test_one_pass_interruption_resume_and_metrics(run_dir, capsys):
+    _run(run_dir, "full", dropout=0.15)
+    logs = [json.loads(line[7:]) for line in capsys.readouterr().out.splitlines() if line.startswith("[step] ")]
+    assert [m["sample_cursor"] for m in logs] == [4, 8, 9]
+    assert [m["rows"] for m in logs] == [4, 4, 1]
+    assert [m["lr"] for m in logs] == pytest.approx([5e-4, 2.75e-4, 5e-5])
+    assert all(m["grad_norm"] > 0 and m["tokens_per_second"] > 0 for m in logs)
+    data = PackedDataset(run_dir / "cache", seq_len=32)
+    final = _read(run_dir / "full.epoch1")
+    assert final["permutation_sha256"] == data.permutation_sha256
+    assert final["manifest"] == data.manifest
+    assert final["step"] == 3 and final["sample_cursor"] == len(data) == 9
+    assert final["model_version"] == "v4-packed-800m" and final["format_version"] == 2
+    assert final["config"]["block_time_mode"] == final["schedule"]["block_time_mode"] == "clean_history"
+    assert final["schedule"]["objective"] == "mask_only"
+    assert final["schedule"]["pretrain_recipe"] == "packed_2048_v4"
+    assert final["schedule"]["block_size"] == 16
+    assert not any(k.startswith("module.") for k in final["model_state_dict"])
+    totals = final["totals"]
+    assert totals == logs[-1]["totals"]
+    assert totals["input_tokens"] == 194 and totals["blocks"] == 17 and totals["documents"] == 10
+    assert totals["input_slots"] == len(data) * 32 and totals["forward_slots"] == 2 * len(data) * 32
+    assert totals["supervised_tokens"] == sum(int(data[i][2].sum()) for i in range(len(data)))
+    assert logs[-1]["cumulative_ce"] == pytest.approx(
+        sum(m["ce"] * m["supervised_tokens"] for m in logs) / totals["supervised_tokens"])
+    _run(run_dir, "stop", "--stop_after_steps", "1", dropout=0.15)
+    assert_same(_read(run_dir / "stop.step1"), _read(run_dir / "full.step1"))
+    _run(run_dir, "resumed", "--resume", str(run_dir / "stop.step1"), dropout=0.15)
+    assert_same(_read(run_dir / "resumed.epoch1"), final)
+
+
+def _check_token_mean(root, ckpt):
+    data = PackedDataset(root / "cache", seq_len=32)
+    batch = default_collate([data[i] for i in range(4)])
+    assert len(set(batch[2].sum(1).tolist())) > 1
+    torch.manual_seed(1337)
+    cfg = _tiny("cpu")
+    cfg.lr, cfg.weight_decay = 5e-4, 0.1
+    model = trainer.PackedMiniDLLM(cfg)
+    optimizer = trainer.build_optimizer(model, cfg)
+    loss = model(*batch) / batch[2].sum()
+    assert ckpt["totals"]["loss_sum"] / ckpt["totals"]["supervised_tokens"] == pytest.approx(loss.item())
+    loss.backward()
+    norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 100, error_if_nonfinite=True)
+    optimizer.step()
+    assert 0 < norm < 100
+    saved = ckpt["optimizer_state_dict"]
+    assert [g["weight_decay"] for g in saved["param_groups"]] == [0.1, 0.0]
+    assert all(g["betas"] == (0.9, 0.95) for g in saved["param_groups"])
+    torch.testing.assert_close(saved["state"], optimizer.state_dict()["state"], rtol=1e-4, atol=1e-7)
+
+
+def test_global_supervised_token_mean_and_retention(run_dir):
+    _run(run_dir, "mean", "--grad_clip", "100")
+    _check_token_mean(run_dir, _read(run_dir / "mean.step1"))
+    _run(run_dir, "short", "--keep_last", "1")
+    assert not (run_dir / "short.step1").exists()
+    assert (run_dir / "short.step2").is_file() and (run_dir / "short.epoch1").is_file()
+    with pytest.raises(RuntimeError, match="already exists"):
+        _run(run_dir, "short")
+    with pytest.raises(RuntimeError, match="new output prefix"):
+        _run(run_dir, "short", "--resume", str(run_dir / "short.step2"))
+
+
+def test_scheduler_full_pass_and_single_step():
+    args = SimpleNamespace(batch_size=2, global_batch_size=1024, save_every=50, keep_last=2, seed=1337,
+                           lr=5e-4, grad_clip=1.0, warmup_steps=None, backend="nccl")
+    for rows, steps, warmup in ((1, 1, 0), (1025, 2, 1), (12 * 1024, 12, 1), (12 * 1024 + 1, 13, 2),
+                                (25 * 1024, 25, 2), (25 * 1024 + 1, 26, 3)):
+        s = trainer.schedule_for_rows(args, rows, 8)
+        assert s["accumulation_steps"] == 64 and s["updates_per_epoch"] == steps
+        assert s["warmup_steps"] == warmup
+        assert trainer._lr(0, s) == pytest.approx(5e-4 / max(warmup, 1))
+        assert trainer._lr(steps - 1, s) == pytest.approx(5e-5 if steps > 1 else 5e-4)
+    rows = 967 * 1024 - 1
+    s = trainer.schedule_for_rows(args, rows, 8)
+    assert s["updates_per_epoch"] == 967 and s["warmup_steps"] == 78
+    # Updates are numbered from one in logs and from zero in lr_at.
+    assert trainer._lr(0, s) == pytest.approx(5e-4 / 78)
+    assert trainer._lr(77, s) == 5e-4
+    first_decay = 5e-5 + 4.5e-4 * (1 + math.cos(math.pi / 889)) / 2
+    assert trainer._lr(78, s) == pytest.approx(first_decay, abs=1e-15)
+    assert trainer._lr(78, s) < trainer._lr(77, s)
+    assert trainer._lr(966, s) == pytest.approx(5e-5)
+    for explicit in (1, 20, 966):
+        args.warmup_steps = explicit
+        assert trainer.schedule_for_rows(args, rows, 8)["warmup_steps"] == explicit
+    for invalid in (-1, 0, 967):
+        args.warmup_steps = invalid
+        with pytest.raises(ValueError, match="warmup_steps"):
+            trainer.schedule_for_rows(args, rows, 8)
+    args.warmup_steps = None
+    args.batch_size = 3
+    with pytest.raises(ValueError, match="batch"):
+        trainer.schedule_for_rows(args, 51200, 8)
+
+
+def test_resume_rejects_incompatible_or_corrupt_state(run_dir):
+    _run(run_dir, "stop", "--stop_after_steps", "1")
+    path = run_dir / "stop.step1"
+    with pytest.raises(ValueError, match="schedule"):
+        _run(run_dir, "bad", "--seed", "23", "--resume", str(path))
+    with pytest.raises(ValueError, match="schedule"):
+        _run(run_dir, "bad", "--warmup_steps", "2", "--resume", str(path))
+    with pytest.raises(ValueError, match="SHA-256"):
+        _run(run_dir, "bad", "--expected_tokenizer_sha256", "0" * 64)
+    for mutate in (
+        lambda s: s.update(model_version="v3-blockwise-800m"),
+        lambda s: s.update(checkpoint_kind="pretrain_epoch"),
+        lambda s: s["manifest"].update(raw_sha256="0" * 64),
+        lambda s: s.update(permutation_sha256="0" * 64),
+        lambda s: s.update(sample_cursor=3),
+        lambda s: s["totals"].update(input_tokens=1),
+        lambda s: s["totals"].update(forward_slots=123),
+        lambda s: s["optimizer_state_dict"]["param_groups"][0].update(lr=1e-3),
+        lambda s: s["optimizer_state_dict"]["state"][0]["step"].add_(1),
+        lambda s: s["optimizer_state_dict"]["state"][0]["exp_avg_sq"].fill_(-1),
+        lambda s: s["optimizer_state_dict"]["state"][0]["exp_avg"].fill_(float("nan")),
+        lambda s: s["model_state_dict"]["token_emb.weight"].fill_(float("inf")),
+        lambda s: s["rng_states"][0].pop("torch"),
+        lambda s: s["rng_states"][0].update(torch=torch.zeros(2)),
+        lambda s: s["rng_states"][0].update(torch=torch.Generator().manual_seed(8).get_state()),
+    ):
+        checkpoint = _read(path)
+        mutate(checkpoint)
+        torch.save(checkpoint, run_dir / "mutated")
+        with pytest.raises(ValueError, match="resume validation failed"):
+            _run(run_dir, "bad", "--resume", str(run_dir / "mutated"))
+    assert not list(run_dir.glob("bad.*"))
+
+
+@pytest.mark.parametrize("bad_grad", [False, True])
+def test_nonfinite_prevents_optimizer_step(run_dir, bad_grad):
+    original = trainer.PackedMiniDLLM.forward
+
+    def corrupt(model, *args):
+        loss = original(model, *args)
+        if bad_grad:
+            loss.register_hook(lambda grad: grad * float("nan"))
+            return loss
+        return loss + float("inf")
+
+    with patch.object(trainer.PackedMiniDLLM, "forward", corrupt), patch.object(torch.optim.AdamW, "step") as step:
+        with pytest.raises((ValueError, RuntimeError), match="non-finite"):
+            _run(run_dir, "bad")
+        step.assert_not_called()
+    assert not list(run_dir.glob("bad.*"))
+
+
+def _ddp_worker(rank, root):
+    dist.init_process_group("gloo", init_method=(root / "rendezvous").as_uri(), rank=rank,
+                            world_size=2, timeout=timedelta(seconds=60))
+    try:
+        seen = []
+        original = PackedDataset.__getitem__
+
+        def track(dataset, row):
+            seen.append(row)
+            return original(dataset, row)
+
+        with patch.object(PackedDataset, "__getitem__", track):
+            _run(root, "ddp", "--grad_clip", "100")
+        assert seen == list(range(rank, 9, 2))
+        with patch.object(trainer, "SEQ_LEN", 32):
+            rows = PackedDataset(root / "cache", seq_len=32)
+            for n in (1, 2, 3):
+                batches, counts = trainer._batches(rows, 0, n, {"batch_size": 2}, torch.device("cpu"))
+                assert len(batches) == 1 and batches[0][1] == (rank < n)
+                assert counts["rows"] == n and counts["forward_slots"] == max(2, n) * 64
+        _run(root, "continued", "--grad_clip", "100", "--resume", str(root / "ddp.step1"))
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires a local Gloo process group")
+def test_two_rank_mean_dummy_tail_and_resume(run_dir):
+    torch.multiprocessing.spawn(_ddp_worker, args=(run_dir,), nprocs=2, join=True)
+    _check_token_mean(run_dir, _read(run_dir / "ddp.step1"))
+    final = _read(run_dir / "ddp.epoch1")
+    assert_same(final, _read(run_dir / "continued.epoch1"))
+    assert len(final["rng_states"]) == 2
+    assert final["totals"]["forward_slots"] == 10 * 32 * 2
+    _run(run_dir, "single", "--grad_clip", "100")
+    single = _read(run_dir / "single.epoch1")
+    for key in trainer.COUNTS:
+        if key != "forward_slots":
+            assert single["totals"][key] == final["totals"][key]
+    torch.testing.assert_close(final["optimizer_state_dict"]["state"], single["optimizer_state_dict"]["state"],
+                               rtol=1e-4, atol=1e-7)

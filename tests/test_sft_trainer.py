@@ -121,7 +121,7 @@ def test_strict_init_provenance(tmp_path):
     saved = initial_checkpoint(cfg, manifest)
     trainer.validate_initialization(saved, cfg, manifest)
     variants = []
-    for key, value in (("epoch", 2), ("model_version", "v3-blockwise-800m-sft"),
+    for key, value in (("model_version", "v3-blockwise-800m-sft"),
                        ("config", saved["config"] | {"rope_theta": 5000.0}),
                        ("manifest", saved["manifest"] | {"tokenizer_sha256": "different"}),
                        ("manifest", saved["manifest"] | {"vocab_size": 6401})):
@@ -192,7 +192,7 @@ def test_synthetic_end_to_end_fresh_optimizer_and_no_overwrite(tmp_path):
         result = torch.load(out, weights_only=True)
         assert result["model_version"] == "v3-blockwise-800m-sft"
         assert result["cache_fingerprint"] == manifest["fingerprint"]
-        assert result["initialization"] == "epoch1_weights_only_fresh_optimizer"
+        assert result["initialization"] == "weights_only_fresh_optimizer"
         assert result["step"] > 0 and result["eval_loss"] > 0
         assert all(not name.startswith("module.") for name in result["model_state_dict"])
         assert any(not torch.equal(value, result["model_state_dict"][name])

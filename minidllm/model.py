@@ -24,11 +24,15 @@
 """
 
 import math
+from numbers import Real
 from typing import Optional, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+
+_DEFAULT_EDITING_THRESHOLD = object()
 
 
 # ==============================================================================
@@ -126,7 +130,7 @@ def apply_rotary_emb(
 
     张量形状变换:
         x: (B, num_heads, L, head_dim)
-        cos, sin: (L, rotary_dim // 2) 或预先裁剪好的对应长度切片
+        cos, sin: (L, rotary_dim // 2) 或逐行指定文档位置的 (B, L, rotary_dim // 2)
     计算方式:
         将前 rotary_dim 维切分为相邻配对分量，剩余维度原样保留
         旋转变换矩阵为 [[cos, -sin], [sin, cos]]:
@@ -136,12 +140,13 @@ def apply_rotary_emb(
     """
     B, H, L, D = x.shape
     rotary_dim = cos.shape[-1] * 2
-    if (cos.shape != sin.shape or cos.ndim != 2 or cos.shape[0] < L
+    if (cos.shape != sin.shape or cos.ndim not in (2, 3) or cos.shape[-2] < L
+            or (cos.ndim == 3 and cos.shape[0] != B)
             or not 0 < rotary_dim <= D):
         raise ValueError("RoPE cache must cover the sequence and fit the head dimension")
-    # 裁剪到当前输入长度，并广播到每个 batch 和注意力头。
-    cos = cos[:L].unsqueeze(0).unsqueeze(0).to(dtype=x.dtype, device=x.device)
-    sin = sin[:L].unsqueeze(0).unsqueeze(0).to(dtype=x.dtype, device=x.device)
+    # 共享位置表或每行独立位置表均广播到所有注意力头。
+    cos = cos[..., :L, :].reshape(-1, 1, L, rotary_dim // 2).to(dtype=x.dtype, device=x.device)
+    sin = sin[..., :L, :].reshape(-1, 1, L, rotary_dim // 2).to(dtype=x.dtype, device=x.device)
 
     # 交错切片: 偶数与奇数索引
     x1 = x[..., :rotary_dim:2]
@@ -169,13 +174,16 @@ class Attention(nn.Module):
       Memory-Efficient Attention，极大优化显存与吞吐量。
     """
     def __init__(self, dim: int, n_heads: int, head_dim: int, dropout: float = 0.0,
-                 use_qk_norm: bool = True, norm_eps: float = 1e-6):
+                 use_qk_norm: bool = True, norm_eps: float = 1e-6, n_kv_heads: Optional[int] = None):
         super().__init__()
         self.n_heads = n_heads
+        self.n_kv_heads = n_heads if n_kv_heads is None else n_kv_heads
+        if type(self.n_kv_heads) is not int or self.n_kv_heads < 1 or n_heads % self.n_kv_heads:
+            raise ValueError("n_kv_heads must be a positive divisor of n_heads")
         self.head_dim = head_dim
         self.dropout = dropout
         # 融合投影 Q, K, V
-        self.qkv = nn.Linear(dim, 3 * n_heads * head_dim, bias=False)
+        self.qkv = nn.Linear(dim, (n_heads + 2 * self.n_kv_heads) * head_dim, bias=False)
         self.q_norm = RMSNorm(head_dim, eps=norm_eps) if use_qk_norm else nn.Identity()
         self.k_norm = RMSNorm(head_dim, eps=norm_eps) if use_qk_norm else nn.Identity()
         # 输出线性层
@@ -204,9 +212,8 @@ class Attention(nn.Module):
                 raise ValueError("key_valid requires at least one true key per row")
 
         # 1. 投影 QKV 并拆分各注意力头
-        # qkv: (B, L, 3, n_heads, head_dim)
-        qkv = self.qkv(x).view(B, L, 3, self.n_heads, self.head_dim)
-        q, k, v = qkv.unbind(2)  # 各为 (B, L, n_heads, head_dim)
+        sizes = (self.n_heads, self.n_kv_heads, self.n_kv_heads)
+        q, k, v = self.qkv(x).view(B, L, sum(sizes), self.head_dim).split(sizes, dim=2)
 
         # 变换为标准多头格式: (B, n_heads, L, head_dim)
         q = q.transpose(1, 2)
@@ -214,10 +221,14 @@ class Attention(nn.Module):
         v = v.transpose(1, 2)
 
         # 2. 逐头 Q/K RMSNorm 使用 FP32 统计，再旋转前缀维度；V 保持不变。
-        q = self.q_norm(q.float()).to(dtype=q.dtype)
-        k = self.k_norm(k.float()).to(dtype=k.dtype)
-        q = apply_rotary_emb(q, cos, sin)
-        k = apply_rotary_emb(k, cos, sin)
+        repeats = self.n_heads // self.n_kv_heads
+        # MindLM GQA 在 FP32 旋转后才扩展 KV 头，旧 MHA 保留原旋转精度。
+        rotary_dtype = torch.float32 if repeats > 1 else q.dtype
+        q = apply_rotary_emb(self.q_norm(q.float()).to(rotary_dtype), cos, sin).to(v.dtype)
+        k = apply_rotary_emb(self.k_norm(k.float()).to(rotary_dtype), cos, sin).to(v.dtype)
+        if repeats > 1:
+            k = k.repeat_interleave(repeats, dim=1)
+            v = v.repeat_interleave(repeats, dim=1)
 
         # 3. PyTorch 原生高效 SDPA 注意力计算 (可选块级单向掩码)
         # 注意：训练阶段且 dropout > 0 时启用 dropout_p
@@ -256,12 +267,12 @@ class Block(nn.Module):
         由 MiniDLLM 的全局时间模块对每个 block 独立投影输出 (scale_attn, shift_attn, scale_ffn, shift_ffn)。
     """
     def __init__(self, dim: int, n_heads: int, head_dim: int, hidden_dim: int, dropout: float = 0.0,
-                 use_qk_norm: bool = True, norm_eps: float = 1e-6):
+                 use_qk_norm: bool = True, norm_eps: float = 1e-6, n_kv_heads: Optional[int] = None):
         super().__init__()
-        self.norm1 = RMSNorm(dim)
+        self.norm1 = RMSNorm(dim, eps=norm_eps)
         self.attn = Attention(dim, n_heads, head_dim, dropout=dropout,
-                              use_qk_norm=use_qk_norm, norm_eps=norm_eps)
-        self.norm2 = RMSNorm(dim)
+                              use_qk_norm=use_qk_norm, norm_eps=norm_eps, n_kv_heads=n_kv_heads)
+        self.norm2 = RMSNorm(dim, eps=norm_eps)
         self.ffn = SwiGLU(dim, hidden_dim)
         self.dropout = nn.Dropout(dropout)
 
@@ -288,7 +299,9 @@ class Block(nn.Module):
         """
         # --- 1. Attention 模块 (带调制) ---
         normed_attn = self.norm1(x) * (1.0 + scale_attn) + shift_attn
-        attn_out = self.attn(normed_attn, cos, sin, key_valid=key_valid, block_mask=block_mask)
+        # 打包训练保留 (B, blocks, tokens, dim) 以广播块级时间调制，仅在注意力内展平。
+        attn_out = self.attn(normed_attn.flatten(1, -2), cos, sin,
+                             key_valid=key_valid, block_mask=block_mask).reshape_as(x)
         x = x + self.dropout(attn_out)
 
         # --- 2. FFN (SwiGLU) 模块 (带调制) ---
@@ -322,9 +335,14 @@ class MiniDLLM(nn.Module):
         self.block_time_mode = getattr(config, "block_time_mode", "global")
         if self.block_time_mode not in ("global", "clean_history"):
             raise ValueError("block_time_mode must be 'global' or 'clean_history'")
+        init_scheme = getattr(config, "init_scheme", "default")
+        if init_scheme not in ("default", "mindlm"):
+            raise ValueError("unsupported init_scheme")
 
         # 1. 词嵌入
-        self.token_emb = nn.Embedding(config.vocab_size, config.d_model)
+        # MindLM 共享词表仅初始化一次，跳过 Embedding 的默认单位方差初始化。
+        weight = torch.empty(config.vocab_size, config.d_model) if init_scheme == "mindlm" else None
+        self.token_emb = nn.Embedding(config.vocab_size, config.d_model, _weight=weight)
 
         # 2. RoPE 旋转位置编码缓存 (注册为 buffer，不参与梯度反传，自动适配 device)
         rope_theta = getattr(config, "rope_theta", 10000.0)
@@ -340,7 +358,9 @@ class MiniDLLM(nn.Module):
         # 3. 多层自适应时间条件生成网络 (Multi-layer Adaptive Time MLP)
         # 将标量 t in [0, 1] 映射到高维特征，并为每一层生成 4 个调制向量 (scale/shift for attn & ffn)
         # 每个 block 需要 4 * d_model 的调制参数，总计输出层维度: n_layers * 4 * d_model
-        time_hidden_dim = config.d_model
+        time_hidden_dim = getattr(config, "time_hidden_dim", config.d_model)
+        if type(time_hidden_dim) is not int or time_hidden_dim < 1:
+            raise ValueError("time_hidden_dim must be a positive integer")
         self.time_mlp = nn.Sequential(
             nn.Linear(1, time_hidden_dim),
             nn.SiLU(),
@@ -359,6 +379,7 @@ class MiniDLLM(nn.Module):
             Block(
                 dim=config.d_model,
                 n_heads=config.n_heads,
+                n_kv_heads=getattr(config, "n_kv_heads", None),
                 head_dim=config.head_dim,
                 hidden_dim=ffn_hidden_dim,
                 dropout=getattr(config, "dropout", 0.0),
@@ -371,9 +392,21 @@ class MiniDLLM(nn.Module):
         # 5. 输出归一化与独立 LM Head
         norm_eps = getattr(config, "norm_eps", 1e-6)
         self.norm_f = RMSNorm(config.d_model, eps=norm_eps)
-        self.lm_head = nn.Linear(config.d_model, config.vocab_size, bias=False)
-        if getattr(config, "tie_word_embeddings", False):
+        tied = getattr(config, "tie_word_embeddings", False)
+        head_device = "meta" if tied and init_scheme == "mindlm" else None
+        self.lm_head = nn.Linear(config.d_model, config.vocab_size, bias=False, device=head_device)
+        if tied:
             self.lm_head.weight = self.token_emb.weight
+        if init_scheme == "mindlm":
+            nn.init.normal_(self.token_emb.weight, std=0.02)
+            if not tied:
+                nn.init.normal_(self.lm_head.weight, std=0.02)
+            residual_std = 0.02 / math.sqrt(2 * self.n_layers)
+            for block in self.blocks:
+                for layer in (block.attn.qkv, block.ffn.gate, block.ffn.up):
+                    nn.init.normal_(layer.weight, std=0.02)
+                for layer in (block.attn.o, block.ffn.down):
+                    nn.init.normal_(layer.weight, std=residual_std)
 
     def _get_rope_cache(self, L: int, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
         """获取并按需动态扩展 RoPE 缓存表 (支持超出预设 max_seq_len 时的外推扩展)."""
@@ -535,6 +568,49 @@ class MiniDLLM(nn.Module):
         return t
 
     # ---- 增强型迭代精炼生成算法 (Iterative Refinement Generation) ----
+    def _validated_scores(
+        self, logits: torch.Tensor, start: int = 0,
+        positions: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """校验 logits 有限性、屏蔽 MASK token 并做最大值中心化，返回 FP32 scores。"""
+        scores = logits.to(dtype=torch.float32, copy=True)
+        valid = torch.isfinite(scores).all(dim=-1)
+        scores[:, self.config.mask_token_id] = -torch.inf
+        peak = scores.amax(dim=-1, keepdim=True)
+        valid &= torch.isfinite(peak.squeeze(-1))
+        if not valid.all():
+            row = (~valid).nonzero()[0, 0]
+            position = start + int(row if positions is None else positions[row])
+            raise ValueError(f"non-finite logits or no valid token at position {position}")
+        return scores.sub_(peak)
+
+    def _generation_probs(
+        self, logits: torch.Tensor, temperature: float = 1.0, start: int = 0,
+        positions: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """仅在可写入文本的 token 上归一化；temperature=0 时返回未缩放概率供置信度使用。"""
+        if not 0 <= temperature <= torch.finfo(torch.float32).max:
+            raise ValueError("temperature must be non-negative and finite in float32")
+        scores = self._validated_scores(logits, start, positions)
+        if temperature > 0 and temperature != 1.0:
+            scores = scores / max(temperature, 1e-6)
+        return F.softmax(scores, dim=-1)
+
+    def _select_tokens_from_logits(
+        self, logits: torch.Tensor, temperature: float, sample: bool, start: int = 0,
+        positions: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """置信度始终按未缩放真实概率 (T=1) 计算；temperature=0 或 sample=False 时贪心选词。"""
+        if not 0 <= temperature <= torch.finfo(torch.float32).max:
+            raise ValueError("temperature must be non-negative and finite in float32")
+        scores = self._validated_scores(logits, start, positions)
+        conf_probs = F.softmax(scores, dim=-1)
+        if not sample or temperature == 0:
+            return conf_probs.max(-1)
+        sample_probs = conf_probs if temperature == 1.0 else F.softmax(scores / max(temperature, 1e-6), dim=-1)
+        pred = torch.multinomial(sample_probs, num_samples=1)
+        return conf_probs.gather(-1, pred).squeeze(-1), pred.squeeze(-1)
+
     @torch.no_grad()
     def generate(
         self,
@@ -572,6 +648,10 @@ class MiniDLLM(nn.Module):
         返回:
             seq: (P + gen_len,) 包含完整 Prompt 与生成 Token 的一维张量
         """
+        if steps < 1:
+            raise ValueError("steps must be positive")
+        if gen_len < 0:
+            raise ValueError("gen_len must be non-negative")
         device = device or prompt_ids.device
         prompt_len = len(prompt_ids)
         L = prompt_len + gen_len
@@ -579,6 +659,8 @@ class MiniDLLM(nn.Module):
         # 初始化完整序列并填满 mask_token_id
         seq = torch.full((L,), self.config.mask_token_id, dtype=torch.long, device=device)
         seq[:prompt_len] = prompt_ids
+        if gen_len == 0:
+            return seq
 
         # known 标记已定稿位置：Prompt 区域永远为 True，不可被修改
         known = torch.zeros(L, dtype=torch.bool, device=device)
@@ -595,8 +677,8 @@ class MiniDLLM(nn.Module):
                     # 前向推断当前完整序列的置信度
                     curr_t = torch.tensor([(~known).sum().item() / L], device=device)
                     curr_logits = self.forward(seq.unsqueeze(0), curr_t)[0]
-                    curr_probs = F.softmax(curr_logits / max(temperature, 1e-6), dim=-1)
-                    curr_conf = curr_probs.max(-1).values
+                    curr_probs = self._generation_probs(curr_logits, 1.0)
+                    curr_conf = curr_probs.gather(-1, seq[:, None]).squeeze(-1)
                     # 找出置信度过低的可疑位置，重新重置为未确认 (重新交由后续步骤修复)
                     low_conf = (curr_conf < editing_threshold) & generated_mask
                     if low_conf.any():
@@ -608,22 +690,16 @@ class MiniDLLM(nn.Module):
             t = torch.tensor([n_unknown_now / L], device=device)
 
             logits = self.forward(seq.unsqueeze(0), t)[0]  # (L, vocab_size)
-            probs = F.softmax(logits / max(temperature, 1e-6), dim=-1)
 
-            # 3. 决定预测 Token 与对应的置信度
-            if sample:
-                pred = torch.multinomial(probs, num_samples=1).squeeze(-1)
-                conf = torch.gather(probs, -1, pred.unsqueeze(-1)).squeeze(-1)
-            else:
-                conf, pred = probs.max(-1)
+            # 3. 决定预测 Token 与对应的未缩放置信度 (temperature=0 等价于贪心)
+            conf, pred = self._select_tokens_from_logits(logits, temperature, sample)
 
             # 4. 根据预设衰减进度表计算本轮结束时允许保留的最大未揭开数量
             # 线性衰减调度: 从 gen_len 递减至 0
             keep_masked = int(round(gen_len * (1.0 - (i + 1) / steps)))
 
             unknown_mask = ~known
-            n_unknown_curr = int(unknown_mask.sum().item())
-            n_unmask = n_unknown_curr - keep_masked
+            n_unmask = n_unknown_now - keep_masked
 
             # 5. 从未知区域中挑选置信度最高的 top-k 位置进行定稿填充
             if n_unmask > 0:
@@ -650,10 +726,14 @@ class MiniDLLM(nn.Module):
         steps_per_block: int = 16,
         temperature: float = 0.9,
         sample: bool = False,
-        editing_threshold: Optional[float] = 0.3,
+        editing_threshold: Optional[float] = _DEFAULT_EDITING_THRESHOLD,
         repetition_penalty: float = 1.0,
         device: Optional[torch.device] = None,
         eos_token_id: Optional[int] = None,
+        *,
+        confidence_threshold: Optional[float] = None,
+        denoise_trace: Optional[list] = None,
+        early_eos: bool = True,
     ) -> torch.Tensor:
         """基于分块半自回归掩码扩散 (Block-wise Semi-Autoregressive Masked Diffusion, 如 LLaDA) 的文本生成.
 
@@ -668,35 +748,57 @@ class MiniDLLM(nn.Module):
              既不能被重新掩蔽也不能被修改，作为稳定的强先验上下文。
             - 当前块可关注全部前序块及块内 token；前序块不能关注未来块，块内双向。
         3. 重复惩罚机制 (Repetition Penalty):
-           - 当 repetition_penalty > 1.0 时，对活跃块预测位置处、且此前在先验上下文 (Prior Context) 中已出现过的
+           - 当 repetition_penalty > 1.0 时，对活跃块未定位置处、且在先验上下文或当前块已定稿位置中已出现过的
              token ID 对应的 logit 进行折扣惩罚：
              若 logit > 0 则 logit = logit / repetition_penalty；
              若 logit <= 0 则 logit = logit * repetition_penalty。
-             有效抑制掩码扩散在较长序列去噪时可能产生的退化循环或局部死循环重复。
+             有效抑制掩码扩散在跨块或同块内去噪时可能产生的局部双写与退化循环。
         4. 块内渐进揭掩码与动态编辑反思:
            - 在当前活跃块内，迭代执行 steps_per_block 步去噪。每步根据块内未定掩码比例设置时间步 t，计算模型预测分布。
            - 支持块级动态重掩码 (editing_threshold)：若块内此前揭开的位置置信度过低，可重新退回掩码状态进行自纠错重写。
-           - 按线性进度逐轮挑选置信度最高 (Top-K) 的 token 进行揭码定稿，直到当前块所有 token 完全定稿，再前进至下一块。
+           - 默认按线性进度定稿。设置 confidence_threshold 后，每轮确认所有达标候选，若无达标则确认概率最高的一个。
+             动态模式只预测未定位置，达到步数上限时用本轮预测补齐当前块。
 
         参数:
             prompt_ids: (P,) 输入前缀 token id 一维张量
             gen_len: 需要续写生成的目标 token 总数量
             block_size: 每个分块包含的最大 token 数量 (默认 16)
-            steps_per_block: 每个分块执行的离散扩散迭代去噪步数 (默认 16)
+            steps_per_block: 每个分块的最大去噪步数 (默认 16)
             temperature: 采样或 softmax 缩放温度 (默认 0.9)
             sample: 是否根据概率分布多项式采样 (True 为采样，False 为贪心 argmax)
-            editing_threshold: 置信度重掩码阈值 (默认 0.3；若设置且 > 0，当前块内已揭开但置信度低于此值的 token 将重新被掩盖重写)
+            editing_threshold: 重掩码阈值。默认 0.3，启用动态定稿或记录轨迹时默认关闭，且不支持正值。
             repetition_penalty: 重复惩罚系数 (默认 1.0 表示不惩罚；若 > 1.0 则降低历史 token 的采样概率)
             device: 运算设备 (若为 None 则默认跟随 prompt_ids.device)
-            eos_token_id: 在当前块定稿后遇到此 token 即结束，默认生成固定长度。
+            eos_token_id: 仅检查新生成且已定稿的 token。未指定时生成固定长度。
+            confidence_threshold: 候选 token 的最低确认概率，范围 [0, 1]。None 使用线性调度。
+            denoise_trace: 可选列表，每轮追加块编号、轮次、剩余数、定稿数、达标数、保底与强制补齐情况。
+                           因 EOS 跳过的未定位置记为 skipped_after_eos，已写入的后缀计入 committed。
+            early_eos: 默认在每轮定稿后截到最左 EOS，冻结该边界，只继续补全前面的空位。
+                       False 保留整块定稿后再截断的行为。
         返回:
             seq: 完整 Prompt 加最多 gen_len 个生成 token，提前结束时包含首个生成的 EOS。
         """
+        if block_size < 1:
+            raise ValueError("block_size must be positive")
+        if steps_per_block < 1:
+            raise ValueError("steps_per_block must be positive")
+        if gen_len < 0:
+            raise ValueError("gen_len must be non-negative")
+        dynamic = confidence_threshold is not None
+        if dynamic and (not isinstance(confidence_threshold, Real) or not 0 <= confidence_threshold <= 1):
+            raise ValueError("confidence_threshold must be finite and in [0, 1]")
+        if denoise_trace is not None and not isinstance(denoise_trace, list):
+            raise ValueError("denoise_trace must be a list")
+        if editing_threshold is _DEFAULT_EDITING_THRESHOLD:
+            editing_threshold = None if dynamic or denoise_trace is not None else 0.3
+        if (dynamic or denoise_trace is not None) and editing_threshold not in (None, 0.0):
+            raise ValueError("confidence_threshold and denoise_trace require editing_threshold=None or 0")
         device = device or prompt_ids.device
         curr_seq = prompt_ids.to(device=device).clone()
         total_generated = 0
         block_ids = torch.zeros(curr_seq.size(0), dtype=torch.long, device=device)
         block_index = 0
+        check_eos = early_eos and eos_token_id is not None and eos_token_id != self.config.mask_token_id
 
         while total_generated < gen_len:
             curr_block_len = min(block_size, gen_len - total_generated)
@@ -717,80 +819,122 @@ class MiniDLLM(nn.Module):
                 torch.full((curr_block_len,), block_index, dtype=torch.long, device=device),
             ])
 
-            # 记录历史先验上下文 token 集合，供重复惩罚使用 (仅包含当前块之前的 token)
-            prior_tokens = set(curr_seq[:curr_block_start].tolist()) if repetition_penalty > 1.0 else set()
-
             # known 标记已定稿位置：当前块之前的所有 token 均已冻结，块内初始全为 False
             known_block = torch.zeros(curr_block_len, dtype=torch.bool, device=device)
+            pending = torch.arange(curr_block_len, device=device) if dynamic else None
+            eos_committed = False
+            remaining = curr_block_len
 
             for step in range(steps_per_block):
                 # 1. 块级动态重掩码 / 编辑反思检查 (Re-masking / Self-Correction within Active Block)
                 if editing_threshold is not None and editing_threshold > 0.0 and step > 0:
-                    if known_block.any():
+                    editable = known_block[:-1] if eos_committed else known_block
+                    if editable.any():
                         n_unmask_block = int((~known_block).sum().item())
                         t_edit = torch.tensor([n_unmask_block / curr_block_len], device=device)
                         edit_logits = self.forward(curr_seq.unsqueeze(0), t_edit, block_ids=block_ids)[0]  # (curr_len, V)
                         edit_block_logits = edit_logits[curr_block_start:curr_block_end]
-                        edit_probs = F.softmax(edit_block_logits / max(temperature, 1e-6), dim=-1)
-                        edit_conf = edit_probs.max(-1).values
+                        edit_probs = self._generation_probs(edit_block_logits, 1.0, curr_block_start)
+                        current = curr_seq[curr_block_start:curr_block_end]
+                        edit_conf = edit_probs.gather(-1, current[:, None]).squeeze(-1)
 
                         low_conf = (edit_conf < editing_threshold) & known_block
+                        if eos_committed:
+                            low_conf[-1] = False
                         if low_conf.any():
                             known_block[low_conf] = False
                             low_conf_indices = low_conf.nonzero(as_tuple=True)[0]
                             curr_seq[curr_block_start + low_conf_indices] = self.config.mask_token_id
 
                 # 2. 计算当前块内未定 token 比例作为时间标量 t
-                n_unknown_block = int((~known_block).sum().item())
+                n_unknown_block = pending.numel() if dynamic else int((~known_block).sum().item())
                 t = torch.tensor([n_unknown_block / curr_block_len], device=device)
 
                 # 3. 完整序列前向传播，注意力限制为块间单向、块内双向
                 logits = self.forward(curr_seq.unsqueeze(0), t, block_ids=block_ids)[0]  # (curr_len, V)
-                block_logits = logits[curr_block_start:curr_block_end].clone()  # (curr_block_len, V)
+                block_logits = logits[curr_block_start:curr_block_end]  # (curr_block_len, V)
+                if dynamic:
+                    block_logits = block_logits.index_select(0, pending)
 
-                # 4. 在活跃块位置施加重复惩罚 (Repetition Penalty)
-                if repetition_penalty > 1.0 and prior_tokens:
-                    prior_tensor = torch.tensor(list(prior_tokens), dtype=torch.long, device=device)
-                    selected_logits = block_logits[:, prior_tensor]
-                    penalized = torch.where(
-                        selected_logits > 0,
-                        selected_logits / repetition_penalty,
-                        selected_logits * repetition_penalty,
-                    )
-                    block_logits[:, prior_tensor] = penalized
+                # 4. 在活跃块位置施加重复惩罚 (Repetition Penalty)，覆盖前序块及当前块已定稿 token
+                if repetition_penalty > 1.0:
+                    committed = curr_seq[curr_seq != self.config.mask_token_id]
+                    if committed.numel():
+                        block_logits = block_logits.to(dtype=torch.float32, copy=True)
+                        prior_tensor = torch.unique(committed)
+                        selected_logits = block_logits[:, prior_tensor]
+                        penalized = torch.where(
+                            selected_logits > 0,
+                            selected_logits / repetition_penalty,
+                            selected_logits * repetition_penalty,
+                        )
+                        block_logits[:, prior_tensor] = penalized
 
-                # 5. 计算概率分布与预测 Token / 置信度
-                probs = F.softmax(block_logits / max(temperature, 1e-6), dim=-1)
-                if sample:
-                    pred = torch.multinomial(probs, num_samples=1).squeeze(-1)  # (curr_block_len,)
-                    conf = torch.gather(probs, -1, pred.unsqueeze(-1)).squeeze(-1)
+                # 5. 计算未缩放置信度与预测 Token (temperature=0 等价于贪心选词，但保留真实置信度排序)
+                conf, pred = self._select_tokens_from_logits(
+                    block_logits, temperature, sample, curr_block_start, pending
+                )
+
+                # 6. 只写入当前块未定位置，最后一步在同一次前向中全部定稿。
+                if dynamic:
+                    chosen = conf >= confidence_threshold
+                    if denoise_trace is not None:
+                        eligible = int(chosen.sum().item())
+                    if step + 1 == steps_per_block:
+                        curr_seq[curr_block_start + pending] = pred
+                        n_unmask = n_unknown_block
+                    else:
+                        # 有达标项时最大值已在其中。直接加入最大值可避免同步检查是否为空。
+                        chosen.scatter_(0, conf.argmax().view(1), True)
+                        curr_seq[curr_block_start + pending] = torch.where(chosen, pred, self.config.mask_token_id)
+                        pending = pending[~chosen]
+                        n_unmask = n_unknown_block - pending.numel()
                 else:
-                    conf, pred = probs.max(-1)  # (curr_block_len,)
+                    keep_masked = int(round(curr_block_len * (1.0 - (step + 1) / steps_per_block)))
+                    if eos_committed:
+                        # 缩短后的线性计划可能超过剩余空位，即使执行编辑也至少净推进一个位置。
+                        keep_masked = min(keep_masked, remaining - 1)
+                    n_unmask = n_unknown_block - keep_masked
+                    if n_unmask > 0:
+                        conf_unknown = conf.clone()
+                        conf_unknown[known_block] = -float("inf")
+                        _, topk_idx = conf_unknown.topk(n_unmask)
+                        curr_seq[curr_block_start + topk_idx] = pred[topk_idx]
+                        known_block[topk_idx] = True
 
-                # 6. 计算本步结束后计划保留的未揭码数量 (线性递减调度)
-                keep_masked = int(round(curr_block_len * (1.0 - (step + 1) / steps_per_block)))
-                n_unknown_curr = int((~known_block).sum().item())
-                n_unmask = n_unknown_curr - keep_masked
+                remaining = n_unknown_block - n_unmask
+                skipped = 0
+                if check_eos and n_unmask:
+                    # 只读当前块实际写入的结果。一次取回短块，同时确定首个 EOS 与跳过的 MASK 数。
+                    active = curr_seq[curr_block_start:].tolist()
+                    if eos_token_id in active:
+                        eos_committed = True
+                        curr_block_len = active.index(eos_token_id) + 1
+                        curr_block_end = curr_block_start + curr_block_len
+                        skipped = active[curr_block_len:].count(self.config.mask_token_id)
+                        remaining -= skipped
+                        curr_seq = curr_seq[:curr_block_end]
+                        block_ids = block_ids[:curr_block_end]
+                        known_block = known_block[:curr_block_len]
+                        if dynamic:
+                            # pending 始终按原位置递增，裁掉的未定项都在尾部。
+                            pending = pending[:remaining]
 
-                # 7. 从当前块未知位置中挑选置信度最高的 top-k 位置定稿
-                if n_unmask > 0:
-                    conf_unknown = conf.clone()
-                    conf_unknown[known_block] = -float("inf")
-                    _, topk_idx = conf_unknown.topk(n_unmask)
-                    curr_seq[curr_block_start + topk_idx] = pred[topk_idx]
-                    known_block[topk_idx] = True
-
-                # 若当前块已全部揭开定稿，可提前结束该块的去噪循环
-                if known_block.all():
+                if denoise_trace is not None:
+                    denoise_trace.append(dict(
+                        block=block_index - 1, step=step + 1, remaining=n_unknown_block,
+                        committed=n_unmask, eligible=eligible if dynamic else None,
+                        fallback=dynamic and eligible == 0,
+                        forced=n_unmask - max(1, eligible) if dynamic else 0,
+                    ))
+                    if skipped:
+                        denoise_trace[-1]["skipped_after_eos"] = skipped
+                if not remaining:
                     break
 
-            # 若步数耗尽仍有未揭码位置，执行兜底定稿
-            if not known_block.all():
-                remaining_unknown = ~known_block
-                rem_indices = remaining_unknown.nonzero(as_tuple=True)[0]
-                curr_seq[curr_block_start + rem_indices] = pred[rem_indices]
-
-            if eos_token_id is not None:
+            if eos_committed:
+                return curr_seq
+            if not early_eos and eos_token_id is not None:
                 eos_offsets = (curr_seq[curr_block_start:] == eos_token_id).nonzero(as_tuple=True)[0]
                 if eos_offsets.numel():
                     return curr_seq[:curr_block_start + int(eos_offsets[0]) + 1]
